@@ -10,6 +10,8 @@ import zlib
 import numpy as np
 from osgeo import gdal
 
+from .merge_topology import topology_path
+
 
 # Hold one exclusive lock across cleanup and publication so two jobs cannot mix their tile
 # generations in the same output directory.
@@ -157,6 +159,11 @@ def publish(staged, prefix, marker, task):
     # restart must schedule the pair again even if its NPZ already exists.
     metadata.unlink(missing_ok=True)
     os.replace(staged, archive)
+    # Older runs have no derived topology. Its embedded geometry signature
+    # makes any stale sidecar harmless, even across a crash between renames.
+    staged_topology = topology_path(staged)
+    if staged_topology.is_file():
+        os.replace(staged_topology, topology_path(archive))
     os.replace(staged_marker, metadata)
 
 

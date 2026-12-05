@@ -1489,7 +1489,16 @@ def mpi_remesh_options_from_config(config):
         raise ValueError('mpi_lloyd_boundary_tol belongs to the retired distributed smoother; remove it from the configuration')
     if getattr(config, 'lloyd_itr', 0) != 0:
         raise ValueError('lloyd_itr must be 0 with MPI remeshing; smoothing does not preserve the validated patch criteria')
-    return {'merge_method': 'remesh',
+    # Keep the two changes to seam geometry opt-in so a production checkpoint
+    # can be compared against the same parents and refinement criteria.
+    switches = {}
+    for name, default in (('remesh_cache_topology', True), ('remesh_parallel_repairs', True),
+                          ('remesh_geometric_seam', False), ('remesh_fixed_vertex_repair', False)):
+        value = getattr(config, 'mpi_' + name, default)
+        if not isinstance(value, bool):
+            raise ValueError(f'mpi_{name} must be True or False')
+        switches[name] = value
+    return {**switches, 'merge_method': 'remesh',
             'remesh_band_width': getattr(config, 'mpi_remesh_band_width', None),
             'remesh_max_attempts': getattr(config, 'mpi_remesh_max_attempts', 12),
             'remesh_max_vertices': getattr(config, 'mpi_remesh_max_vertices', 500000),

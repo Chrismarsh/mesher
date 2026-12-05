@@ -28,6 +28,8 @@ def mesh_tile(args):
     if args.get("merge_method", "remesh") != "remesh":
         raise ValueError('Shared-edge meshing has been retired; regenerate tasks with mpi_merge_method="remesh"')
     from mesher.mesher_utls.mpi_remesh import load_domain, load_constraints, remesh_domain, tile_domain
+    from mesher.mesher_utls import merge_topology
+    cache_topology = args.get('remesh_cache_topology', True)
     tile_bbox = args['tile_bbox']
     band = args['band_width']
     domain = tile_domain(load_domain(args['outer_polygon_shp']), tile_bbox, band, args['tile_prefix'],
@@ -35,12 +37,21 @@ def mesh_tile(args):
     if domain.is_empty:
         debug_log(args, f'Tile core owns no domain area; skipping halo meshing [{args["tile_prefix"]}]')
         verts, tris = np.empty((0, 3)), np.empty((0, 3), dtype=np.int64)
+        neighbours = tris
     else:
-        verts, tris = remesh_domain(domain, load_constraints(args['constraints']), args, args['base_dir'])
+        patch = remesh_domain(domain, load_constraints(args['constraints']), args, args['base_dir'],
+                              return_neighbours=cache_topology)
+        verts, tris = patch
+        if cache_topology:
+            neighbours = patch.neighbours
     prefix = args['base_dir'] + args['tile_prefix']
     with tempfile.TemporaryDirectory(dir=args['base_dir'], prefix='tile-output-') as work:
         staged = Path(work)/'tile.npz'
         np.savez(staged, verts=verts, tris=tris)
+        if cache_topology:
+            summary = merge_topology.summarize(verts, tris, neighbours, work)
+            merge_topology.save(merge_topology.topology_path(staged), merge_topology.geometry_key(staged),
+                                neighbours, summary)
         publish(staged, prefix, dict(tile_bbox=tile_bbox, core_bbox=tile_bbox, band_width=band,
                                      empty_tile=len(tris) == 0, merge_method='remesh'), args)
 

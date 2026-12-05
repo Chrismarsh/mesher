@@ -39,6 +39,27 @@ def bbox_union(a, b):
     ]
 
 
+def cavity_cache_key(args, meta_a, meta_b):
+    """Identify partial work on this pair, including its starting seam and repair policy.
+
+    A topology cache or a different worker count changes how we reach the same
+    validated boundary. An experimental geometric search can select a different
+    boundary outright. Keep those retries separate, and retain the original
+    digest for existing FABDEM checkpoints with both experiments off.
+    """
+    binary = Path(shutil.which(args['mesher_path']) or args['mesher_path']).resolve()
+    stat = binary.stat()
+    identity = [1, args['checkpoint_run'], meta_a['checkpoint']['generation'],
+                meta_b['checkpoint']['generation'], str(binary), stat.st_size, stat.st_mtime_ns,
+                args.get('remesh_max_vertices', 500000), args.get('remesh_max_active_faces', 2000000),
+                args.get('remesh_max_attempts', 12), args['remesh_band_width']]
+    experiments = [name for name in ('remesh_geometric_seam', 'remesh_fixed_vertex_repair')
+                   if args.get(name, False)]
+    if experiments:
+        identity.append(experiments)
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 # Read the parents' committed core bounds, solve their common seam, and publish the staged mesh
 # and marker together for the next merge level.
 def merge_tiles(args):
@@ -79,17 +100,17 @@ def merge_tiles(args):
             # never pick up pieces produced under the old criteria or geometry.
             cache = Path(directory) / 'pieces'
             if 'checkpoint_run' in args:
-                binary = Path(shutil.which(args['mesher_path']) or args['mesher_path']).resolve()
-                stat = binary.stat()
-                identity = [1, args['checkpoint_run'], meta_a['checkpoint']['generation'],
-                            meta_b['checkpoint']['generation'], str(binary), stat.st_size, stat.st_mtime_ns,
-                            args.get('remesh_max_vertices', 500000), args.get('remesh_max_active_faces', 2000000),
-                            args.get('remesh_max_attempts', 12), args['remesh_band_width']]
-                key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+                key = cavity_cache_key(args, meta_a, meta_b)
                 cache = Path(prefix + '.cavity-pieces') / key
                 args = dict(args, _seam_retry_path=cache / 'seam-retry.npz')
             args = dict(args, _cavity_cache=cache)
 
+        # A legacy parent's first merge must build its neighbours. Reserve a
+        # restart location even with a single rank and no cavity-piece cache.
+        topology_work = None
+        if args.get('remesh_cache_topology', True) and '_seam_retry_path' not in args:
+            topology_work = Path(prefix + '.topology-work')
+            args = dict(args, _topology_retry_dir=topology_work)
         report = merge_disk_cavity(tile_a['npz'], bounds_a, tile_b['npz'], bounds_b,
             load_domain(args['outer_polygon_shp']), load_constraints(args['constraints']),
             args, staged_archive)
@@ -99,6 +120,8 @@ def merge_tiles(args):
                 empty_tile=report['output_faces'] == 0, merge_method='remesh', remesh_report=report), args)
         # Until the pair marker is committed a PBS timeout must leave all
         # accepted pieces available. Reproduction logs live outside the cache.
+        if topology_work is not None and topology_work.is_dir():
+            shutil.rmtree(topology_work, ignore_errors=True)
         if cache is not None and cache.exists():
             shutil.rmtree(cache, ignore_errors=True)
             if 'checkpoint_run' in args:

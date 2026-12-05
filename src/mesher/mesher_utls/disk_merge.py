@@ -4,7 +4,7 @@ Full-mesh passes are sequential/batched IO (selection, topology, publication).
 Only the seam region and its interface/physical-boundary geometry are assembled
 in memory. The existing native refinement and parent-repair rules still apply.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import math
 import json
 import zlib
@@ -21,47 +21,37 @@ from shapely.ops import polygonize
 
 from mesher.mesh_store import batches, disk_array, open_mesh_arrays, check_boundary_geometry
 from mesher.mesh_topology import MeshTopologyError, build_neighbours
+from . import merge_topology
 from . import mpi_remesh as remesh
+from .disk_frontier import DiskFrontier, inactive_area, selected_boundary
 from .mpi_progress import debug_log, report_phase
 from .mpi_resume import write_marker
 
 
-def selected_boundary(vertices, triangles, neighbours, active):
-    """Walk the perimeter of the faces that will remain on disk.
-
-    Yield the disk face ID, its edge's vertex IDs, their XY coordinates and
-    a flag marking an active neighbour. Only flagged edges need partners
-    in the local mesh. Both kinds of edge bound the disk footprint.
-    """
-    for lo, hi in batches(len(triangles)):
-        block = neighbours[lo:hi]
-        retained = ~active[lo:hi]
-        for slot in range(3):
-            adjacent = block[:, slot]
-            cut = adjacent < 0
-            valid = ~cut
-            cut[valid] = active[adjacent[valid]]
-            for local in np.flatnonzero(retained & cut):
-                face = lo + int(local)
-                tri = triangles[face]
-                p, q, r = vertices[tri, :2]
-                i, j = tri[(slot+1) % 3], tri[(slot+2) % 3]
-                a, b = vertices[i, :2], vertices[j, :2]
-                if (q[0]-p[0])*(r[1]-p[1]) - (q[1]-p[1])*(r[0]-p[0]) < 0:
-                    i, j, a, b = j, i, b, a
-                yield face, (i, j), (tuple(a), tuple(b)), adjacent[local] >= 0
+@contextmanager
+def _measure(totals, key):
+    """Include rejected or interrupted phases when accounting for wall time."""
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        totals[key] += time.perf_counter() - start
 
 
-def inactive_coverage(vertices, triangles, neighbours, active):
+def inactive_coverage(vertices, triangles, neighbours, active, frontier=None):
     """Return the disk footprint and the two lookups needed to reattach it.
 
     Sorted XY endpoint pairs identify the disk face behind each cut edge
     even after the local mesh is renumbered. The vertex-ID-to-XY map lets
     a later expansion recover shared vertices from this input tile.
     """
+    if frontier is not None and frontier.coverage is not None:
+        return frontier.coverage
     directed, edges, interfaces = set(), [], {}
     cut_vertices = {}
-    for face, ids, pair, internal in selected_boundary(vertices, triangles, neighbours, active):
+    boundary = (frontier.boundary() if frontier is not None
+                else selected_boundary(vertices, triangles, neighbours, active))
+    for face, ids, pair, internal in boundary:
         directed.add(pair)
         edges.append(LineString(pair))
         if internal:
@@ -78,14 +68,17 @@ def inactive_coverage(vertices, triangles, neighbours, active):
         if (coords[0], coords[1]) in directed:
             pieces.append(polygon)
     coverage = remesh.polygon_domain(union_all(pieces))
-    total = 0.
-    for lo, hi in batches(len(triangles)):
-        pts = vertices[triangles[lo:hi][~active[lo:hi]], :2]
-        u, v = pts[:, 1]-pts[:, 0], pts[:, 2]-pts[:, 0]
-        total += .5*np.abs(u[:, 0]*v[:, 1]-u[:, 1]*v[:, 0]).sum()
-    if abs(total-coverage.area) > remesh.area_tolerance(coverage):
+    tolerance = remesh.area_tolerance(coverage)
+    total = (frontier.checked_area(coverage.area, tolerance) if frontier is not None
+             else inactive_area(vertices, triangles, active))
+    if abs(total-coverage.area) > tolerance:
         raise remesh.PatchError('Disk interior has inconsistent boundary coverage')
-    return coverage, interfaces, cut_vertices
+    result = coverage, interfaces, cut_vertices
+    if frontier is not None:
+        # A defect may expand only one input's collar. Reuse the other
+        # footprint and exact owner maps until one of its faces moves.
+        frontier.coverage = result
+    return result
 
 
 def grow_active(active, neighbours, seeds, rings, max_faces=None):
@@ -214,8 +207,9 @@ def extend_cached_region(cached, inputs, pending):
     return np.vstack(vertices), np.vstack(triangles), np.concatenate(keep)
 
 
-def subdivide_disk_interface(inputs, active, parents, missing, vertices, triangles, boundary_ids, keys, options, directory):
-    """Stage each repairable parent. Only its own complete chain can replace it."""
+def subdivide_disk_interface(inputs, active, parents, missing, vertices, triangles, boundary_ids, keys,
+                             options, directory, *, frontiers=None, constraints=(), parent_capacity=None, stats=None):
+    """Stage complete passing replacements, then verify their new shared cut before promotion."""
     adjacent = {}
     for a, b in keys:
         adjacent.setdefault(a, []).append(b)
@@ -250,23 +244,37 @@ def subdivide_disk_interface(inputs, active, parents, missing, vertices, triangl
         return None
 
     result = remesh.subdivide_parents(records, options, directory)
+    replacements, rejected = [], []
+    for repair in result['repairs']:
+        side, face = owners[repair['id']]
+        if repair['accepted']:
+            replacements.append((side, (face,), repair['triangles']))
+        else:
+            rejected.append((side, face))
+    paired = []
+    if rejected and options.get('remesh_fixed_vertex_repair', False):
+        from .fixed_vertex_repair import reconnect_pairs
+        max_faces = options.get('remesh_max_active_faces', 2000000)
+        face_capacity = max_faces - len(triangles) - sum(len(children) for _, _, children in replacements)
+        parent_capacity = max_faces if parent_capacity is None else parent_capacity
+        paired = reconnect_pairs(inputs, active, missing, adjacent, rejected, replacements, constraints,
+                                 options, directory, face_capacity, parent_capacity - len(replacements),
+                                 stats if stats is not None else {})
+        replacements.extend(paired)
     # One rejected child keeps its whole parent on disk. Other parents in
     # the same backend batch can still contribute all of their children.
     accepted = [[], []]
     ids = dict(boundary_ids)
     extra, children = [], []
-    for repair in result['repairs']:
-        if not repair['accepted']:
-            continue
-        side, face = owners[repair['id']]
-        accepted[side].append(face)
+    for side, faces, repaired_triangles in replacements:
+        accepted[side].extend(faces)
         v, t, _ = inputs[side]
-        for point in v[t[face]]:
+        for point in v[t[list(faces)].ravel()]:
             xy = tuple(point[:2])
             if xy not in ids:
                 ids[xy] = len(vertices) + len(extra)
                 extra.append(point)
-        children.extend([ids[tuple(p)] for p in child] for child in repair['triangles'])
+        children.extend([ids[tuple(p)] for p in child] for child in repaired_triangles)
     if not children:
         return None
     if extra:
@@ -280,11 +288,13 @@ def subdivide_disk_interface(inputs, active, parents, missing, vertices, triangl
     # Moving an accepted parent into the seam exposes its other edges and may
     # introduce a shared corner. Re-index the new cut before caching any work.
     unresolved, shared = [], []
-    for values, selection, faces, old_edges in zip(inputs, active, accepted, missing):
+    for side, (values, selection, faces, old_edges) in enumerate(zip(inputs, active, accepted, missing)):
         edges, endpoints = set(), {}
         selection[faces] = True
         try:
-            for _, indices, pair, internal in selected_boundary(*values, selection):
+            frontier = frontiers[side] if frontiers is not None else None
+            boundary = frontier.boundary(faces) if frontier is not None else selected_boundary(*values, selection)
+            for _, indices, pair, internal in boundary:
                 if internal:
                     edge = tuple(sorted(pair))
                     if edge not in repaired_keys:
@@ -296,6 +306,8 @@ def subdivide_disk_interface(inputs, active, parents, missing, vertices, triangl
             selection[faces] = False
         unresolved.append(edges)
         shared.append(endpoints)
+    if stats is not None and options.get('remesh_fixed_vertex_repair', False):
+        stats['fixed_vertex_pairs_accepted'] = len(paired)
     return vertices, triangles, accepted, unresolved, shared, repaired_ids, repaired_keys
 
 
@@ -420,7 +432,7 @@ def repair_seam_boundary(vertices, triangles, keys, boundary_ids, missing, cut_v
     return updated_v, updated_t, unresolved, updated_ids, np.flatnonzero(retry[~drop])
 
 
-def stream_join(inputs, active, local_v, local_t, work):
+def stream_join(inputs, active, local_v, local_t, work, frontiers=None):
     """Compact immutable interiors and append the patch using exact XY IDs.
 
     Input interiors occupy disjoint ownership boxes. Only patch coordinates
@@ -444,8 +456,11 @@ def stream_join(inputs, active, local_v, local_t, work):
     if len(lookup) != len(local_v):
         raise remesh.PatchError('Local merge contains coincident vertex IDs')
     local_ids = np.full(len(local_v), -1, dtype=np.int64)
-    for (vertices, triangles, neighbours), selection, ids in zip(inputs, active, mappings):
-        for _, endpoints, pair, _ in selected_boundary(vertices, triangles, neighbours, selection):
+    for side, ((vertices, triangles, neighbours), selection, ids) in enumerate(zip(inputs, active, mappings)):
+        frontier = frontiers[side] if frontiers is not None else None
+        boundary = (frontier.boundary() if frontier is not None
+                    else selected_boundary(vertices, triangles, neighbours, selection))
+        for _, endpoints, pair, _ in boundary:
             for old, key in zip(endpoints, pair):
                 local = lookup.get(key)
                 if local is not None:
@@ -568,36 +583,34 @@ def merge_disk_cavity(path_a, bounds_a, path_b, bounds_b, domain, constraints, o
               max(bounds_a[2], bounds_b[2]), max(bounds_a[3], bounds_b[3])]
     target = remesh._clipped_domain(domain, bounds, 0, width/2, options.get('out_prefix'),
                                     options.get('mesher_debug', False))
+    screen = remesh.CircumdiskScreen(domain, constraints) if options.get('remesh_geometric_seam') else None
+    geometric_preserved = None
     with tempfile.TemporaryDirectory(prefix='seam-store-', dir=directory) as name, ExitStack() as stack:
         work = Path(name)
         inputs, active = [], []
+        topology_summaries = []
+        topology_cache_hits = 0
+        cache_topology = options.get('remesh_cache_topology', True)
+        retry_cache = options.get('_topology_retry_dir')
+        if options.get('_seam_retry_path') is not None:
+            retry_cache = Path(options['_seam_retry_path']).parent
         input_seconds = 0.0
         input_neighbour_seconds = 0.0
-        for index, (path, core) in enumerate(((path_a, bounds_a), (path_b, bounds_b))):
+        for index, path in enumerate((path_a, path_b)):
             report_phase(options, f'opening input {index+1}/2')
             read_started = time.perf_counter()
-            v, t = stack.enter_context(open_mesh_arrays(path, work))
+            mesh = stack.enter_context(open(path, 'rb'))
+            v, t = stack.enter_context(open_mesh_arrays(mesh, work))
             input_seconds += time.perf_counter() - read_started
-            report_phase(options, f'building neighbours for input {index+1}/2 ({len(t):,} faces)')
+            report_phase(options, f'loading topology for input {index+1}/2 ({len(t):,} faces)')
             neighbour_started = time.perf_counter()
-            neighbours = (build_neighbours(t, len(v), v, chunk_size=32768,
-                output_path=work/f'neighbours-{index}.npy', temporary_directory=work)
-                if len(t) else np.empty((0, 3), dtype=np.int64))
+            legacy_cache = Path(retry_cache) / f'input{index}-topology.npz' if retry_cache is not None else None
+            neighbours, summary, hit = merge_topology.input_topology(
+                mesh, path, v, t, work/f'topology-{index}', cache_topology, legacy_cache)
+            topology_summaries.append(summary)
+            topology_cache_hits += hit
             input_neighbour_seconds += time.perf_counter() - neighbour_started
-            # Active faces belong to the local solve. This includes collar
-            # triangles we hope to keep, so the disk cut can move outward
-            # without forcing every newly loaded face to be remeshed.
-            report_phase(options, f'selecting seam faces in input {index+1}/2')
             selection = disk_array(work/f'active-{index}.npy', (len(t),), bool)
-            for lo, hi in batches(len(t)):
-                selection[lo:hi] = ~remesh._retain_mask(v, t[lo:hi], core, axis, seam, width)
-            # A four-ring collar gives local parent repairs room before touching disk interiors.
-            seeds = []
-            for lo, hi in batches(len(t)):
-                adjacent = neighbours[lo:hi]
-                touches_active = ((adjacent >= 0) & selection[adjacent]).any(axis=1)
-                seeds.extend(lo + np.flatnonzero(~selection[lo:hi] & touches_active))
-            grow_active(selection, neighbours, seeds, 3)
             inputs.append((v, t, neighbours)); active.append(selection)
         reports = []
         cached = None
@@ -611,10 +624,12 @@ def merge_disk_cavity(path_a, bounds_a, path_b, bounds_b, domain, constraints, o
         # face on the disk cut and move it into the solve that can change its edge.
         def release_disk_parents(chords):
             count = 0
-            for values, selection, released in zip(inputs, active, roundoff_parents):
-                boundary = selected_boundary(*values, selection)
+            for values, selection, released, frontier in zip(inputs, active, roundoff_parents, frontiers):
+                boundary = frontier.boundary() if frontier is not None else selected_boundary(*values, selection)
                 seeds = remesh._roundoff_owners(chords, ((face, xy) for face, _, xy, _ in boundary))
                 selection[seeds] = True
+                if frontier is not None:
+                    frontier.activate(seeds)
                 released.update(seeds)
                 count += len(seeds)
             if count:
@@ -626,22 +641,58 @@ def merge_disk_cavity(path_a, bounds_a, path_b, bounds_b, domain, constraints, o
         attempt = 0
         retry_path = options.get('_seam_retry_path')
         saved = _load_retry(retry_path, active) if retry_path is not None else None
+        resumed_attempt = None
         if saved is not None:
             cached, pending, roundoff_parents, state = saved
             attempt, collar_rings, previous_unmatched, reused, peak_active, reports = state
-            print(f'Resuming seam attempt {attempt+1}/{limit} [{Path(output).stem}]', flush=True)
+            resumed_attempt = attempt + 1
+            print(f'Resuming seam attempt {resumed_attempt}/{limit} [{Path(output).stem}]', flush=True)
             del saved
+        elif options.get('_require_seam_retry'):
+            # An operator requested a timed replay. Starting over would measure
+            # a different workload and could consume another PBS allocation.
+            raise remesh.PatchError(f'Could not restore the requested seam retry: {retry_path}')
+        else:
+            for index, ((v, t, neighbours), selection, core) in enumerate(
+                    zip(inputs, active, (bounds_a, bounds_b))):
+                # Active faces belong to the local solve. This includes collar
+                # triangles we hope to keep, so the disk cut can move outward
+                # without forcing every newly loaded face to be remeshed.
+                report_phase(options, f'selecting seam faces in input {index+1}/2')
+                for lo, hi in batches(len(t)):
+                    selection[lo:hi] = ~remesh._retain_mask(v, t[lo:hi], core, axis, seam, width, screen)
+                # A four-ring collar gives local parent repairs room before touching disk interiors.
+                seeds = []
+                for lo, hi in batches(len(t)):
+                    rows = lo + np.flatnonzero(selection[lo:hi])
+                    adjacent = neighbours[rows].ravel()
+                    disk = np.unique(adjacent[adjacent >= 0])
+                    seeds.extend(disk[~selection[disk]])
+                grow_active(selection, neighbours, np.unique(np.asarray(seeds, dtype=np.int64)), 3)
+            if screen is not None:
+                geometric_preserved = screen.faces_preserved
+        # Reconstruct the saved frontier from the immutable parents and the
+        # restored mask. Only the selected coordinates and global perimeter
+        # are read. Earlier checkpoint formats identify faces the same way.
+        phase_start = time.perf_counter()
+        frontiers = [DiskFrontier(*values, selection, summary) if summary is not None else None
+                     for values, selection, summary in zip(inputs, active, topology_summaries)]
+        disk_coverage_seconds = time.perf_counter() - phase_start
+        timings = dict(cavity_wall_seconds=0.0, interface_check_seconds=0.0)
         while attempt < limit:
             report_phase(options, f'finding disk interfaces for seam attempt {attempt+1}/{limit}')
             # The mask counts original faces for disk ownership. After a retry
             # their replacements may contain many more triangles, so charge
             # the cached triangle count against the next solve's memory budget.
-            selected_count = sum(int(np.count_nonzero(selection)) for selection in active)
+            phase_start = time.perf_counter()
+            selected_count = sum(f.selected_count if f is not None else int(np.count_nonzero(s))
+                                 for f, s in zip(frontiers, active))
             active_count = (selected_count if cached is None
                             else len(cached[1]) + sum(len(added) for added, _ in pending))
             coverage, cuts, cut_vertices = [], [], []
             for side, (values, selection) in enumerate(zip(inputs, active)):
-                polygon, interfaces, endpoints = inactive_coverage(*values, selection)
+                frontier = frontiers[side]
+                polygon, interfaces, endpoints = inactive_coverage(*values, selection, frontier)
                 # The last solve can split a previously matching edge on either
                 # tile. Close the remaining cut-connected interiors that fit
                 # after reserving the cached candidate and its pending collars.
@@ -657,7 +708,9 @@ def merge_disk_cavity(path_a, bounds_a, path_b, bounds_b, domain, constraints, o
                         active_count += len(added)
                         debug_log(options, f'Final seam recovery [{Path(output).stem}]: '
                                   f'loaded {len(added)} faces touching the disk interface')
-                        polygon, interfaces, endpoints = inactive_coverage(*values, selection)
+                        if frontier is not None:
+                            frontier.activate(added)
+                        polygon, interfaces, endpoints = inactive_coverage(*values, selection, frontier)
                 coverage.append(polygon)
                 cuts.append(interfaces)
                 cut_vertices.append(endpoints)
@@ -674,14 +727,18 @@ def merge_disk_cavity(path_a, bounds_a, path_b, bounds_b, domain, constraints, o
                           *remesh._unbisectable_edges(remesh.line_parts(local_domain.boundary))]
                 if chords and release_disk_parents(chords):
                     cached = None
+                    disk_coverage_seconds += time.perf_counter() - phase_start
                     continue
+            disk_coverage_seconds += time.perf_counter() - phase_start
             if cached is None:
                 av, at, a_ids = compact_region(*inputs[0][:2], active[0])
                 bv, bt, b_ids = compact_region(*inputs[1][:2], active[1])
                 initial_keep = None
-                if any(roundoff_parents):
-                    keep_a = remesh._retain_mask(av, at, bounds_a, axis, seam, width)
-                    keep_b = remesh._retain_mask(bv, bt, bounds_b, axis, seam, width)
+                if screen is not None or any(roundoff_parents):
+                    # The immutable interior and the retained part of its
+                    # loaded collar use the same first-pass geometry criterion.
+                    keep_a = remesh._retain_mask(av, at, bounds_a, axis, seam, width, screen)
+                    keep_b = remesh._retain_mask(bv, bt, bounds_b, axis, seam, width, screen)
                     initial_keep = np.concatenate((keep_a & ~np.isin(a_ids, list(roundoff_parents[0])),
                                                    keep_b & ~np.isin(b_ids, list(roundoff_parents[1]))))
             else:
@@ -698,64 +755,73 @@ def merge_disk_cavity(path_a, bounds_a, path_b, bounds_b, domain, constraints, o
             if previous_unmatched is not None:
                 seam_phase += f' (unmatched disk edges at last check = {previous_unmatched:,})'
             try:
-                lv, lt, report = remesh.merge_cavity(av, at, bounds_a, bv, bt, bounds_b,
-                    domain, constraints, options, directory, prepared_domain=local_domain, initial_keep=initial_keep,
-                    disk_coverage=outside, phase_prefix=seam_phase + ' | ')
-                report_phase(options, f'checking disk interfaces for seam attempt {attempt+1}/{limit}')
-                # Splitting a disk-facing edge leaves the covered area unchanged.
-                # Check its endpoints too, or the split vertex becomes a hanging
-                # node when the two meshes are joined.
-                if len(lt):
-                    # Both checks inspect the same accepted triangles. Share their
-                    # adjacency here, before an interface repair can change face IDs.
-                    local_neighbours = build_neighbours(lt, len(lv), lv)
-                    local_coverage = remesh.mesh_coverage(lv, lt, local_neighbours)
-                    if local_coverage.symmetric_difference(local_domain).area > remesh.area_tolerance(local_domain):
-                        raise remesh.PatchError('Seam region has inconsistent target coverage')
-                    keys, boundary_ids = boundary_index(lv, lt, local_neighbours)
-                    del local_neighbours
-                elif not local_domain.is_empty:
-                    raise remesh.PatchError('Seam region is unexpectedly empty')
-                else:
-                    keys, boundary_ids = set(), {}
-                missing = [interfaces.keys() - keys for interfaces in cuts]
-                reports.append(report)
-                report['unmatched_disk_edges'] = sum(map(len, missing))
-                affected = [sorted({interfaces[edge] for edge in edges}) for interfaces, edges in zip(cuts, missing)]
-                parent_count = sum(map(len, affected))
-                if parent_count and limit > 1 and active_count + parent_count <= max_active:
-                    peak_active = max(peak_active, active_count + parent_count)
-                    repaired = subdivide_disk_interface(inputs, active, affected, missing, lv, lt,
-                                                        boundary_ids, keys, options, directory)
-                    if repaired is not None:
-                        lv, lt, accepted, missing, cut_vertices, boundary_ids, keys = repaired
-                        for selection, faces in zip(active, accepted):
-                            selection[faces] = True
-                        accepted_count = sum(map(len, accepted))
-                        selected_count += accepted_count
+                with _measure(timings, 'cavity_wall_seconds'):
+                    lv, lt, report = remesh.merge_cavity(av, at, bounds_a, bv, bt, bounds_b,
+                        domain, constraints, options, directory, prepared_domain=local_domain, initial_keep=initial_keep,
+                        disk_coverage=outside, phase_prefix=seam_phase + ' | ')
+                with _measure(timings, 'interface_check_seconds'):
+                    report_phase(options, f'checking disk interfaces for seam attempt {attempt+1}/{limit}')
+                    # Splitting a disk-facing edge leaves the covered area unchanged.
+                    # Check its endpoints too, or the split vertex becomes a hanging
+                    # node when the two meshes are joined.
+                    if len(lt):
+                        # Both checks inspect the same accepted triangles. Share their
+                        # adjacency here, before an interface repair can change face IDs.
+                        local_neighbours = build_neighbours(lt, len(lv), lv)
+                        local_coverage = remesh.mesh_coverage(lv, lt, local_neighbours)
+                        if local_coverage.symmetric_difference(local_domain).area > remesh.area_tolerance(local_domain):
+                            raise remesh.PatchError('Seam region has inconsistent target coverage')
+                        keys, boundary_ids = boundary_index(lv, lt, local_neighbours)
+                        del local_neighbours
+                    elif not local_domain.is_empty:
+                        raise remesh.PatchError('Seam region is unexpectedly empty')
+                    else:
+                        keys, boundary_ids = set(), {}
+                    missing = [interfaces.keys() - keys for interfaces in cuts]
+                    reports.append(report)
+                    if geometric_preserved is not None:
+                        report['geometric_seam_faces_preserved_initially'] = geometric_preserved
+                    report['unmatched_disk_edges'] = sum(map(len, missing))
+                    affected = [sorted({interfaces[edge] for edge in edges}) for interfaces, edges in zip(cuts, missing)]
+                    parent_count = sum(map(len, affected))
+                    if parent_count and limit > 1 and active_count + parent_count <= max_active:
+                        peak_active = max(peak_active, active_count + parent_count)
+                        repaired = subdivide_disk_interface(inputs, active, affected, missing, lv, lt,
+                                                            boundary_ids, keys, options, directory,
+                                                            frontiers=frontiers, constraints=constraints,
+                                                            parent_capacity=max_active-active_count, stats=report)
+                        if repaired is not None:
+                            lv, lt, accepted, missing, cut_vertices, boundary_ids, keys = repaired
+                            for selection, faces, frontier in zip(active, accepted, frontiers):
+                                selection[faces] = True
+                                if frontier is not None:
+                                    frontier.activate(faces)
+                            accepted_count = sum(map(len, accepted))
+                            peak_active = max(peak_active, active_count + accepted_count)
+                            selected_count += accepted_count
+                            affected = [sorted({interfaces[e] for e in edges}) for interfaces, edges in zip(cuts, missing)]
+                            parent_count = sum(map(len, affected))
+                            report['disk_parents_subdivided'] = accepted_count
+                            debug_log(options, f'Subdivided {accepted_count} disk parents [{Path(output).stem}]: '
+                                      f'{parent_count} parents still require expansion')
+                    release = np.empty(0, dtype=np.int64)
+                    remaining = sum(map(len, missing))
+                    stalled = previous_unmatched is not None and remaining >= previous_unmatched
+                    if remaining and limit > 1 and (stalled or attempt+1 == limit):
+                        report_phase(options, f'repairing {remaining} disk edges from the seam side')
+                        lv, lt, missing, boundary_ids, release = repair_seam_boundary(
+                            lv, lt, keys, boundary_ids, missing, cut_vertices, constraints, options, directory)
+                        report['disk_edges_restored_from_seam'] = remaining - sum(map(len, missing))
+                        report['seam_faces_released_for_retry'] = len(release)
                         affected = [sorted({interfaces[e] for e in edges}) for interfaces, edges in zip(cuts, missing)]
                         parent_count = sum(map(len, affected))
-                        report['disk_parents_subdivided'] = accepted_count
-                        debug_log(options, f'Subdivided {accepted_count} disk parents [{Path(output).stem}]: '
-                                  f'{parent_count} parents still require expansion')
-                release = np.empty(0, dtype=np.int64)
-                remaining = sum(map(len, missing))
-                stalled = previous_unmatched is not None and remaining >= previous_unmatched
-                if remaining and limit > 1 and (stalled or attempt+1 == limit):
-                    report_phase(options, f'repairing {remaining} disk edges from the seam side')
-                    lv, lt, missing, boundary_ids, release = repair_seam_boundary(
-                        lv, lt, keys, boundary_ids, missing, cut_vertices, constraints, options, directory)
-                    report['disk_edges_restored_from_seam'] = remaining - sum(map(len, missing))
-                    report['seam_faces_released_for_retry'] = len(release)
-                    affected = [sorted({interfaces[e] for e in edges}) for interfaces, edges in zip(cuts, missing)]
-                    parent_count = sum(map(len, affected))
-                    debug_log(options, f"Restored {report['disk_edges_restored_from_seam']} disk edges "
-                              f"from the seam side; {parent_count} disk parents still unmatched")
-                report['unresolved_disk_edges'] = sum(map(len, missing))
-                if any(affected):
-                    shared = [{i: boundary_ids[xy] for i, xy in endpoints.items() if xy in boundary_ids}
-                              for endpoints in cut_vertices]
-                    cached = lv, lt, shared, release
+                        debug_log(options, f"Restored {report['disk_edges_restored_from_seam']} disk edges "
+                                  f"from the seam side; {parent_count} disk parents still unmatched")
+                    report['unresolved_disk_edges'] = sum(map(len, missing))
+                    if any(affected):
+                        shared = [{i: boundary_ids[xy] for i, xy in endpoints.items() if xy in boundary_ids}
+                                  for endpoints in cut_vertices]
+                        cached = lv, lt, shared, release
             except remesh.PatchBoundaryRoundoff as exc:
                 # Preflight can release another disk parent before CGAL runs.
                 # Each successful release shrinks the immutable interior, so
@@ -785,7 +851,10 @@ def merge_disk_cavity(path_a, bounds_a, path_b, bounds_b, domain, constraints, o
             else:
                 if not any(affected):
                     report_phase(options, 'joining the seam to the disk interiors')
-                    out_v, out_t = stream_join(inputs, active, lv, lt, work)
+                    phase_start = time.perf_counter()
+                    out_v, out_t = stream_join(inputs, active, lv, lt, work, frontiers)
+                    join_seconds = time.perf_counter() - phase_start
+                    final_validation_seconds = 0.
                     output_neighbour_seconds = 0.0
                     if len(out_t):
                         report_phase(options, f'building output neighbours ({len(out_t):,} faces)')
@@ -794,7 +863,11 @@ def merge_disk_cavity(path_a, bounds_a, path_b, bounds_b, domain, constraints, o
                             work/'final-neighbours.npy', work)
                         output_neighbour_seconds = time.perf_counter() - neighbour_started
                         report_phase(options, 'checking the merged boundary')
+                        phase_start = time.perf_counter()
                         check_boundary_geometry(out_v, out_t, neighbours, work)
+                        final_validation_seconds = time.perf_counter() - phase_start
+                    else:
+                        neighbours = np.empty((0, 3), dtype=np.int64)
                     # Copy NPY members directly into the backward-compatible NPZ archive.
                     report_phase(options, 'writing the merged archive')
                     write_started = time.perf_counter()
@@ -802,13 +875,25 @@ def merge_disk_cavity(path_a, bounds_a, path_b, bounds_b, domain, constraints, o
                     with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
                         archive.write(work/'verts.npy', 'verts.npy')
                         archive.write(work/'tris.npy', 'tris.npy')
+                    if cache_topology:
+                        # The expensive output audit already produced this exact table. Bind
+                        # it to the staged geometry before either file becomes visible.
+                        summary = merge_topology.summarize(out_v, out_t, neighbours, work)
+                        merge_topology.save(merge_topology.topology_path(output),
+                                            merge_topology.geometry_key(temporary), neighbours, summary)
                     os.replace(temporary, output)
-                    report.update(seam_attempts=attempt+1, seam_attempt_reports=reports[:-1],
+                    report.update(seam_attempts=attempt+1, resumed_seam_attempt=resumed_attempt,
+                        seam_attempt_reports=reports[:-1],
                         peak_loaded_faces=peak_active, seam_work_reused=reused,
                         roundoff_disk_parents=sum(map(len, roundoff_parents)),
                         boundary_halo_area=target.area-domain.intersection(box(*bounds)).area,
                         disk_interior_faces=len(out_t)-len(lt), output_faces=len(out_t),
+                        disk_coverage_seconds=disk_coverage_seconds, **timings, join_seconds=join_seconds,
+                        final_validation_seconds=final_validation_seconds,
+                        frontier_faces_added=sum(f.faces_added for f in frontiers if f is not None),
+                        disk_area_rescans=sum(f.area_rescans for f in frontiers if f is not None),
                         input_seconds=input_seconds, input_neighbour_seconds=input_neighbour_seconds,
+                        input_topology_cache_hits=topology_cache_hits,
                         output_neighbour_seconds=output_neighbour_seconds, output_npz_seconds=time.perf_counter()-write_started,
                         elapsed_seconds=time.perf_counter()-started)
                     return report
@@ -866,6 +951,11 @@ def merge_disk_cavity(path_a, bounds_a, path_b, bounds_b, domain, constraints, o
                 report['closing_disk_components'] = close_components
             else:
                 previous_unmatched = None
+            phase_start = time.perf_counter()
+            for frontier, (added, _) in zip(frontiers, pending):
+                if frontier is not None:
+                    frontier.activate(added)
+            disk_coverage_seconds += time.perf_counter() - phase_start
             attempt += 1
             if retry_path is not None:
                 _save_retry(retry_path, active, pending, cached, roundoff_parents,

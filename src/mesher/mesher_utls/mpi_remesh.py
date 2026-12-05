@@ -25,6 +25,8 @@ from shapely.geometry.polygon import orient
 from shapely.ops import polygonize
 
 from mesher.mesh_topology import MeshTopologyError, build_neighbours, boundary_subdivisions, boundary_node_conflicts
+from mesher.mesh_store import batches
+from mesher.mesher_utls.geometric_seam import CircumdiskScreen
 from mesher.mesher_utls.mpi_progress import debug_log, report_phase
 
 ogr.UseExceptions()
@@ -42,13 +44,14 @@ class PatchResult(tuple):
     """Validated immutable arrays plus explicit CGAL interface lineage."""
     # Keep two-value unpacking for mesh callers while carrying interface lineage and statistics
     # into repair. Read-only geometry can safely be reused by a retry.
-    def __new__(cls, vertices, triangles, interfaces, stats, constrained_edges=None):
+    def __new__(cls, vertices, triangles, interfaces, stats, constrained_edges=None, neighbours=None):
         vertices.setflags(write=False)
         triangles.setflags(write=False)
         result = super().__new__(cls, (vertices, triangles))
         result.interfaces = interfaces
         result.stats = stats
         result.constrained_edges = constrained_edges
+        result.neighbours = neighbours
         return result
 
 
@@ -114,6 +117,7 @@ class PatchPrecisionError(PatchError):
     # so the caller can release the corresponding faces.
     def __init__(self, interface_ids, epsilon):
         self.interface_ids = np.unique(interface_ids)
+        self.epsilon = epsilon
         super().__init__(f'Retained interfaces have a nonzero clearance below coordinate precision '
                          f'({epsilon:.6g}); cavity must grow at {len(self.interface_ids)} edges')
 
@@ -576,12 +580,16 @@ def _precision_interface_ids(linework, fixed_edges, epsilon):
 
 
 def remesh_domain(domain, constraints, options, directory, fixed_edges=(), *, retained_edges=None,
-                  disk_coverage=None, return_constrained_edges=False):
+                  disk_coverage=None, return_constrained_edges=False, return_neighbours=False, component_epsilon=None):
     """Invoke the real C++ refinement criteria, including raster constraints."""
     started = time.perf_counter()
     domain = polygon_domain(domain)
     if domain.is_empty:
-        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64)
+        vertices = np.empty((0, 3))
+        triangles = np.empty((0, 3), dtype=np.int64)
+        if return_neighbours:
+            return PatchResult(vertices, triangles, [], {}, neighbours=triangles)
+        return vertices, triangles
     if options.get('is_geographic', False):
         raise PatchError('MPI remeshing requires a projected working CRS')
     # Node all linework together before passing it to CGAL. Never drop crossings.
@@ -625,7 +633,14 @@ def remesh_domain(domain, constraints, options, directory, fixed_edges=(), *, re
                 stats['preparation_seconds'] = time.perf_counter() - started
                 (work / 'backend.log').write_text(f'Backend not started: {error}\n')
                 raise error
-        epsilon = _coordinate_tolerance(domain)
+            if component_epsilon is not None:
+                # A component worker only knows its fixed interface. The
+                # unsplit call on the coordinator can distinguish a physical
+                # corner from an unbisectable segment owned by a disk face.
+                raise PatchError('A subprecision edge requires the complete retained and disk boundary')
+        # A component near the origin must use the same clearance as the
+        # complete cavity, even if its other polygons are far away.
+        epsilon = _coordinate_tolerance(domain) if component_epsilon is None else component_epsilon
         precision_ids = _precision_interface_ids(linework, fixed_edges, epsilon)
         if len(precision_ids):
             error = PatchPrecisionError(precision_ids, epsilon)
@@ -637,6 +652,11 @@ def remesh_domain(domain, constraints, options, directory, fixed_edges=(), *, re
         if chords:
             affected = _roundoff_owners(chords, retained_edges) if retained_edges is not None else []
             if not affected:
+                if component_epsilon is not None:
+                    # Some retained boundaries are physical and omitted from
+                    # the worker's editable edge list. Check their owners on
+                    # the coordinator before treating a thin ring as harmless.
+                    raise PatchError('A roundoff-width ring requires the complete retained boundary')
                 chords = _roundoff_chords(domain, acute_only=True)
             if chords:
                 detail = (f'{len(affected)} matching retained faces' if affected else
@@ -681,7 +701,7 @@ def remesh_domain(domain, constraints, options, directory, fixed_edges=(), *, re
         io_seconds = time.perf_counter() - io_started
         validation_started = time.perf_counter()
         try:
-            validate_patch(vertices, triangles, domain, constraints, data.get('constrained_edges'))
+            neighbours = validate_patch(vertices, triangles, domain, constraints, data.get('constrained_edges'))
         finally:
             stats.update(io_seconds=io_seconds, validation_seconds=time.perf_counter()-validation_started)
         stats.update(data.get('stats', {}))
@@ -696,8 +716,11 @@ def remesh_domain(domain, constraints, options, directory, fixed_edges=(), *, re
         error.stats = stats
         raise error from exc
     shutil.rmtree(work)
+    # A tile writer can persist the table it just validated. Ordinary cavity
+    # calls release that memory as soon as the patch is returned.
     return PatchResult(vertices, triangles, data.get('interfaces', []), stats,
-                       data.get('constrained_edges') if return_constrained_edges else None)
+                       data.get('constrained_edges') if return_constrained_edges else None,
+                       neighbours=neighbours if return_neighbours else None)
 
 
 def _shared_interface(a, b):
@@ -711,14 +734,23 @@ def _shared_interface(a, b):
     raise PatchError('Tile core boxes must share an exact edge')
 
 
-def _retain_mask(vertices, triangles, bounds, axis, seam, width):
-    """Select whole input faces the tile owns and can keep outside the seam band."""
+def _retain_mask(vertices, triangles, bounds, axis, seam, width, screen=None):
+    """Select whole faces the tile owns and can retain during the initial seam solve."""
     pts = vertices[triangles, :2]
     inside = ((pts >= np.asarray(bounds[:2])) & (pts <= np.asarray(bounds[2:]))).all(axis=(1, 2))
     # A face whose centroid is outside the band can still reach across the
     # seam. Releasing the whole face leaves existing edges for the patch to meet.
     away = (np.abs(pts[:, :, axis] - seam) >= width).all(axis=1)
-    return inside & away
+    keep = inside & away
+    if screen is not None:
+        # Never keep a triangle extending into an overlap or beyond its core.
+        # Restrict circle/feature tests to the old removal band. The initial
+        # geometric selection therefore fits wherever the original one did.
+        candidates = np.flatnonzero(inside & ~away)
+        for lo, hi in batches(len(candidates)):
+            ids = candidates[lo:hi]
+            keep[ids] = screen.clear_of_seam(pts[ids], axis, seam)
+    return keep
 
 
 def _quality_interface_faces(fixed_edges, owners, failures, domain):
@@ -1060,9 +1092,11 @@ def merge_cavity(vertices_a, triangles_a, bounds_a, vertices_b, triangles_b, bou
     joined_v = np.vstack((vertices_a, vertices_b))
     joined_t = np.vstack((triangles_a, triangles_b + len(vertices_a)))
     sources = np.arange(len(joined_t))  # Nonnegative: unchanged original; negative: generation.
+    screen = (CircumdiskScreen(source_domain, constraints)
+              if initial_keep is None and options.get('remesh_geometric_seam') else None)
     keep = (np.asarray(initial_keep, dtype=bool).copy() if initial_keep is not None else
-            np.concatenate((_retain_mask(vertices_a, triangles_a, bounds_a, axis, seam, width),
-                            _retain_mask(vertices_b, triangles_b, bounds_b, axis, seam, width))))
+            np.concatenate((_retain_mask(vertices_a, triangles_a, bounds_a, axis, seam, width, screen),
+                            _retain_mask(vertices_b, triangles_b, bounds_b, axis, seam, width, screen))))
     if keep.shape != (len(joined_t),):
         raise PatchError('Initial cavity selection does not match the working faces')
     neighbours = build_neighbours(joined_t, len(joined_v), joined_v) if len(joined_t) else None
@@ -1076,6 +1110,8 @@ def merge_cavity(vertices_a, triangles_a, bounds_a, vertices_b, triangles_b, bou
     lineage_available = mesher is remesh_domain
     totals = {'subdivided_parents': 0, 'local_repairs': 0, 'patch_triangles_generated': 0,
               'failed_subdivision_parents': 0, 'candidate_interface_faces': 0}
+    if screen is not None:
+        totals['geometric_seam_faces_preserved_initially'] = screen.faces_preserved
 
     # Release connected retained components along artificial interfaces on the last recovery.
     # Components bounded only by physical edges can stay intact.
@@ -1152,9 +1188,21 @@ def merge_cavity(vertices_a, triangles_a, bounds_a, vertices_b, triangles_b, bou
             if mesher is remesh_domain:
                 boundary = _retained_boundary_edges(joined_v, retained, adjacency)
                 patch = None
-                # With zero retained faces there is no retained edge lineage
-                # to translate. Partition only this expensive rebuild, leaving
-                # the ordinary local repair and final disk checks in control.
+                # An island of bad faces can be repaired alongside other
+                # islands while good faces still surround them. Retained
+                # parent IDs are translated back before subdivision below.
+                if (len(retained_ids) and cavity.geom_type == 'MultiPolygon'
+                        and options.get('remesh_parallel_repairs', True) and '_cavity_team' in options
+                        and options['_cavity_team'].comm.size > 1):
+                    from .parallel_cavity import solve_retained
+                    component_started = time.perf_counter()
+                    try:
+                        patch = solve_retained(cavity, constraints, options, fixed, owners, retained,
+                                               phase_prefix.rstrip(' |'))
+                    finally:
+                        record['retained_parallel_seconds'] = time.perf_counter() - component_started
+                # A fully released seam has no retained lineage. It can also
+                # be split along new artificial cuts negotiated by its workers.
                 if (not len(retained_ids) and '_cavity_team' in options
                         and len(joined_t) > options['cavity_target_faces'] and not cavity.is_empty):
                     from .parallel_cavity import solve

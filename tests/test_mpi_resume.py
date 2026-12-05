@@ -111,6 +111,13 @@ write_vtu = write_shp = False
         self.assertEqual(len(self.ran), 4)
         layout = json.loads((self.output / 'dem_mpi_layout.json').read_text())
         final = self.output / layout['final_npz']
+        # Exercise both production paths: leaf neighbours from CGAL's patch
+        # audit, then pair neighbours from the previous disk merge's audit.
+        for archive in (self.output / (first + '.npz'), final):
+            with self.subTest(archive=archive.name):
+                report = json.loads(archive.with_suffix('.json').read_text())['remesh_report']
+                self.assertEqual(report['input_topology_cache_hits'], 2)
+                self.assertTrue(archive.with_suffix('.topology.zip').is_file())
         with np.load(final) as arrays:
             expected = {k: arrays[k].copy() for k in arrays}
         self.assertTrue((self.output.parent / 'dem_mpi.mesh').is_file())

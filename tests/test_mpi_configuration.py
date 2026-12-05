@@ -1,4 +1,5 @@
 """Migration and reuse rules for cavity-only MPI meshing."""
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -8,7 +9,7 @@ import unittest
 from mesher.mesher_cli import (mpi_remesh_options_from_config, validate_mpi_mesh_metadata,
                                compute_tile_grid, compute_mpi_final_npz_path, mpi_final_npz_name)
 from mesher.mesher_utls.MPI_mesh_tiles import mesh_tile
-from mesher.mesher_utls.MPI_merge_tiles import merge_tiles
+from mesher.mesher_utls.MPI_merge_tiles import cavity_cache_key, merge_tiles
 
 
 class MpiConfigurationTests(unittest.TestCase):
@@ -22,7 +23,38 @@ class MpiConfigurationTests(unittest.TestCase):
             mpi_remesh_band_width=100, mpi_remesh_max_attempts=5, mpi_remesh_max_vertices=2000))
         self.assertEqual(configured, {'merge_method': 'remesh', 'remesh_band_width': 100,
                                      'remesh_max_attempts': 5, 'remesh_max_vertices': 2000, 'remesh_max_active_faces': 2000000,
-                                     'cavity_workers': 1, 'cavity_target_faces': 50000})
+                                     'cavity_workers': 1, 'cavity_target_faces': 50000,
+                                     'remesh_cache_topology': True, 'remesh_parallel_repairs': True,
+                                     'remesh_geometric_seam': False, 'remesh_fixed_vertex_repair': False})
+
+    def test_seam_acceleration_config_switches_are_explicit_booleans(self):
+        for name in ('remesh_cache_topology', 'remesh_parallel_repairs',
+                     'remesh_geometric_seam', 'remesh_fixed_vertex_repair'):
+            for enabled in (True, False):
+                settings = SimpleNamespace(**{'mpi_' + name: enabled})
+                self.assertIs(mpi_remesh_options_from_config(settings)[name], enabled)
+            with self.assertRaisesRegex(ValueError, name):
+                mpi_remesh_options_from_config(SimpleNamespace(**{'mpi_' + name: 'False'}))
+
+    def test_existing_seam_checkpoint_remains_reachable(self):
+        # The in-flight checkpoint's directory was hashed by older workers.
+        # Merely upgrading Python or turning off cached topology must find it.
+        with tempfile.TemporaryDirectory() as directory:
+            backend = Path(directory) / 'meshercxx'
+            backend.write_bytes(b'example')
+            stat = backend.stat()
+            args = dict(mesher_path=str(backend), checkpoint_run='run', remesh_band_width=20)
+            parents = [dict(checkpoint={'generation': g}) for g in ('left', 'right')]
+            old = [1, 'run', 'left', 'right', str(backend), stat.st_size, stat.st_mtime_ns,
+                   500000, 2000000, 12, 20]
+            expected = hashlib.sha256(json.dumps(old).encode()).hexdigest()
+            self.assertEqual(cavity_cache_key(args, *parents), expected)
+            self.assertEqual(cavity_cache_key(dict(args, remesh_cache_topology=False,
+                                                   remesh_parallel_repairs=False), *parents), expected)
+            keys = {cavity_cache_key(dict(args, remesh_geometric_seam=geometry,
+                                          remesh_fixed_vertex_repair=fixed), *parents)
+                    for geometry in (False, True) for fixed in (False, True)}
+            self.assertEqual(len(keys), 4)
 
     # Old shared-edge settings describe a different merge algorithm. Rejecting them early
     # prevents silently generating a different mesh.

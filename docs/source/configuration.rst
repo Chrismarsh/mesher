@@ -809,8 +809,9 @@ If Mesher is used on a cluster to process a large domain, the use of a job sched
     :default: 1
 
     Maximum MPI ranks assigned to one pending tile pair. Set this above 1
-    to distribute a large, fully released seam across spare ranks in the
-    same launch. Independent tile pairs take priority and the job stays
+    to distribute a large, fully released seam or independent repairs
+    surrounded by retained faces. Workers use the same configured MPI launch.
+    Independent tile pairs take priority and the job stays
     within ``MPI_nworkers``. The coordinator also meshes pieces. Disk
     selection, final validation and archive assembly still run on the
     coordinator. Each active backend has its own raster cache and working mesh.
@@ -857,6 +858,50 @@ If Mesher is used on a cluster to process a large domain, the use of a job sched
     limit, the merge fails without publishing; increase it only when memory
     permits. This is not a byte limit: native refinement, candidate arrays,
     boundary geometry and GEOS validation also allocate memory.
+
+.. confval:: mpi_remesh_cache_topology
+
+    :type: bool
+    :default: True
+
+    Save validated triangle neighbours, open edge locations and total area in
+    a companion ``.topology.zip`` beside each tile and merged archive. As a seam
+    grows, update only the edges adjacent to transferred faces. This trades
+    disk space for fewer full-mesh reads and edge sorts. Existing runs can
+    resume directly. A missing or stale cache is rebuilt from the parent NPZ.
+
+.. confval:: mpi_remesh_parallel_repairs
+
+    :type: bool
+    :default: True
+
+    When ``mpi_cavity_workers`` gives a pair multiple ranks, solve independent
+    cavity components concurrently even if the seam still contains good
+    triangles. Components that touch or share a retained parent vertex stay
+    together because changing that vertex's neighbourhood can affect both.
+    A single connected repair follows the normal constrained solver.
+
+.. confval:: mpi_remesh_geometric_seam
+
+    :type: bool
+    :default: False
+
+    Experimental. Within the initial band, preserve an owned triangle when
+    its circumdisk clears the tile separator and an enclosing square clears
+    the domain boundary and physical constraints. Ill-conditioned triangles
+    stay in the repair band. The seam can still expand and every candidate
+    must satisfy the usual geometry and terrain checks.
+
+.. confval:: mpi_remesh_fixed_vertex_repair
+
+    :type: bool
+    :default: False
+
+    Experimental. If subdividing one disk triangle along a split seam edge
+    fails quality checks, try retriangulating it together with a neighbour.
+    Use the existing vertices and exact split chain. Pairs touching a stream
+    are left to the constrained solver. Accept a replacement only when its
+    children pass the native criteria and the new disk interface matches.
 
 The distributed MPI smoother has also been retired because it did not preserve
 validated mesh criteria. Remove ``mpi_lloyd_boundary_tol`` and any nonzero

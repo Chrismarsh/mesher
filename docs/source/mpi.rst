@@ -330,11 +330,30 @@ and criteria. Remove ``mpi_lloyd_boundary_tol`` and any nonzero
 ``mpi_global_lloyd`` from MPI configurations; ``mpi_global_lloyd=0`` remains a
 compatibility no-op. Serial Lloyd smoothing is still available via ``lloyd_itr``.
 
-For disk-backed merges, ``input_neighbour_seconds`` measures the time spent
-building adjacency for both input archives and ``output_neighbour_seconds``
-measures the same operation on the joined mesh. These fields in the merge
-JSON's ``remesh_report`` help distinguish full-mesh topology costs from the
-cost of refining the seam.
+For disk-backed merges, ``input_neighbour_seconds`` includes loading cached
+topology or building it for both parents. Each new archive saves the
+neighbour table that was already checked during publication, together with
+the open edge slots and total area. For a mesh with 32-bit face indices
+this costs approximately 12 bytes per face plus 8 bytes per open edge.
+The geometry member sizes and CRCs identify the parent generation. Legacy
+parents stay readable. Their first use rebuilds the table and saves it
+alongside the pending pair's retry state.
+
+On a retry, the coordinator removes disk edges belonging to newly active
+faces and adds the edges just exposed on the disk side. Subtracting the
+transferred area lets it check the polygonized disk perimeter without
+reading every interior triangle again. A discrepancy triggers an independent
+area sum. The joined mesh still receives a full topology check before
+publication. The merge report separates time in disk coverage, cavity
+solves, interface checks, joining and final validation.
+
+Disjoint repair regions can now use the same MPI team while faces are
+retained. Components sharing an editable neighbourhood are solved together.
+The coordinator translates each worker's edge subdivisions back to the
+original retained edge IDs before accepting a join. The optional geometric
+band and fixed-vertex repair can be tested individually. Changing either
+selects a separate partial-retry cache for the pending pair. Already
+completed checkpoints continue to be reusable with ``mesher --resume CONFIG.py``.
 
 Pairwise merges keep unaffected interiors on disk. Before the last seam
 attempt, the worker checks both input tiles for remaining artificial cuts,
@@ -497,6 +516,47 @@ creates a controlled gap after accepted subdivision, reproducing candidate face
 numbers larger than the old retained-face array. It checks local recovery,
 unchanged triangles, complete coverage/topology and rollback on a later budget
 failure.
+
+To compare the merge strategies on the same two parents, run from the Mesher
+checkout with the usual site MPI launcher and Python environment. Use a new
+shared directory for each invocation. A three-rank synthetic run generates
+separate parents at 20 m and 30 m with a stream crossing the tile boundary::
+
+   mpirun -n 3 python tests/benchmark_disk_pair.py --synthetic \
+       --backend /path/to/meshercxx --work-dir /shared/synthetic-seam-comparison
+
+To compare a specific late pair, use the original prepared inputs and the
+two parent archives in their production order. For FABDEM stage 11, row 1,
+column 0, for example::
+
+   d="$HOME/snowcast_domain/snowcastv7/mesher_config/FABDEM"
+   mpirun -n 3 python tests/benchmark_disk_pair.py \
+       --plan "$d/FABDEM_mpi_checkpoint.json" \
+       --left "$d/FABDEM_mpi_stage9_r1_c0.npz" --right "$d/FABDEM_mpi_stage9_r1_c1.npz" \
+       --backend /path/to/meshercxx --work-dir /shared/fabdem-stage11-comparison \
+       --modes baseline topology retained geometry fixed combined
+
+Each mode writes a JSON report with wall time, memory samples, work counts
+and the merge's phase timings. For an interrupted pair, add
+``--resume-from "$d/FABDEM_mpi_stage10_r1_c0"`` and start with
+``--modes baseline topology``. Use the production executable and original
+attempt and resource limits so the partial checkpoint matches. A cold run
+compares all six modes from the same starting geometry. Keep the parents
+generated at the requested tolerance since the merge preserves triangles
+outside the seam.
+
+The geometric selector reduced regenerated patch triangles from 273 to 83
+at 20 m and from 137 to 96 at 30 m in the crossing-stream fixture. At
+30 m the smaller patch took an extra inner cavity attempt and increased
+elapsed time. This is why the experimental switches default to off.
+
+To isolate the disk coverage cost, run
+``PYTHONPATH=src python tests/benchmark_disk_frontier.py``.
+On a 1.28-million-face grid, eight expansions of 256 faces took a median
+of 1.76 seconds with complete scans and 0.92 seconds with incremental
+updates across three runs. Each step produced identical edge owners and
+coverage. Building the topology summary took another 0.13 seconds once.
+These measurements exclude native refinement and final archive publication.
 
 A reproducible synthetic benchmark compares two tile workers followed by one
 pairwise merge with a historical implementation and a serial whole-domain patch

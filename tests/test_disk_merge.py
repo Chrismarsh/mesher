@@ -198,6 +198,18 @@ class DiskMergeTests(unittest.TestCase):
         self.assertGreater(report['disk_interior_faces'], 1000)
         self.assert_valid()
 
+    def test_required_retry_rejects_damaged_snapshot_before_solving(self):
+        path = self.root/'seam-retry.npz'
+        path.write_bytes(b'incomplete checkpoint')
+        with patch.object(mpi_remesh, 'merge_cavity') as solve:
+            with self.assertRaisesRegex(mpi_remesh.PatchError, 'Could not restore'):
+                self.merge(_seam_retry_path=path, _require_seam_retry=True)
+            solve.assert_not_called()
+        # A normal production restart can still recover with a fresh solve.
+        report = self.merge(_seam_retry_path=path)
+        self.assertIsNone(report['resumed_seam_attempt'])
+        self.assert_valid()
+
     def test_resume_after_disk_expansion_starts_at_saved_attempt(self):
         native = mpi_remesh.merge_cavity
         path = self.root/'pieces'/'seam-retry.npz'
@@ -213,7 +225,8 @@ class DiskMergeTests(unittest.TestCase):
         self.assertTrue(path.exists())
         self.assertFalse(self.output.exists())
         with patch.object(mpi_remesh, 'merge_cavity', wraps=native) as solve:
-            report = self.merge(_seam_retry_path=path)
+            report = self.merge(_seam_retry_path=path, _require_seam_retry=True)
+        self.assertEqual(report['resumed_seam_attempt'], 2)
         self.assertEqual(solve.call_count, 1)
         self.assertIsNotNone(solve.call_args.kwargs['initial_keep'])
         self.assertEqual(report['seam_attempts'], 2)

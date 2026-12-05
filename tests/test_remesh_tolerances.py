@@ -150,6 +150,13 @@ class RemeshToleranceTests(unittest.TestCase):
         x, y, xmax, ymax = self.domain.bounds
         self.run_sweep(([x, y, x+612, ymax], [x+612, y, xmax, ymax]), on_disk=True)
 
+    def test_combined_geometric_and_fixed_vertex_repairs(self):
+        # Keeping more parents changes the cut seen by the two-face repair.
+        # Exercise their interaction over the full terrain tolerance range.
+        self.options.update(remesh_geometric_seam=True, remesh_fixed_vertex_repair=True)
+        x, y, xmax, ymax = self.domain.bounds
+        self.run_sweep(([x, y, x+612, ymax], [x+612, y, xmax, ymax]), on_disk=True)
+
     # Rotate the artificial split and exercise the in-memory stitch so the sweep covers both
     # merge paths.
     def test_horizontal_in_memory_seam(self):
