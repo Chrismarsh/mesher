@@ -2,6 +2,8 @@
 
 Synthetic: mpirun -n 4 python tests/benchmark_disk_pair.py --synthetic
     --backend /path/to/meshercxx --work-dir /shared/new-directory
+Long connected band: replace --synthetic with --long-seam 4096
+    --target-faces 12288 --modes topology parallel
 Archived: replace --synthetic with --plan FABDEM_mpi_checkpoint.json
     --left stage9_r1_c0.npz --right stage9_r1_c1.npz (actual filenames).
 To replay a saved outer attempt, also pass --resume-from ORIGINAL_PAIR_PREFIX
@@ -29,7 +31,7 @@ from osgeo import gdal, osr
 from shapely.geometry import LineString, box, mapping
 
 from mesher.mesh_store import batches, open_mesh_arrays
-from mesher.mesher_utls import mpi_remesh as remesh, mpi_resume
+from mesher.mesher_utls import merge_topology, mpi_remesh as remesh, mpi_resume
 from mesher.mesher_utls.MPI_mesh_tiles import mesh_tile
 from mesher.mesher_utls.MPI_merge_tiles import cavity_cache_key, merge_tiles
 from mesher.mesher_utls.parallel_cavity import CavityTeam
@@ -38,7 +40,8 @@ from mesher.mesher_utls.parallel_cavity import CavityTeam
 FEATURES = ('remesh_cache_topology', 'remesh_parallel_repairs',
             'remesh_geometric_seam', 'remesh_fixed_vertex_repair')
 MODES = {'baseline': (), 'topology': FEATURES[:1], 'retained': FEATURES[1:2],
-         'geometry': FEATURES[2:3], 'fixed': FEATURES[3:], 'combined': FEATURES}
+         'geometry': FEATURES[2:3], 'fixed': FEATURES[3:], 'combined': FEATURES,
+         'parallel': FEATURES[:2]}
 
 
 def archived_task(args):
@@ -128,6 +131,53 @@ def synthetic_task(directory, backend, tolerance):
         parents[side] = dict(npz=str(prefix)+'.npz', meta=str(prefix)+'.json')
     task.update(parents)
     return task
+
+
+def long_seam_task(directory, backend, rows):
+    """Give the last pair an irregular, connected 100 m per row seam and two streams.
+
+    A flat raster isolates geometry and scheduling from terrain complexity.
+    Both input grids have known topology, as they would after an earlier
+    merge. Perturb their interior rows so cuts must join oblique boundaries.
+    """
+    from benchmark_disk_frontier import grid
+    directory.mkdir()
+    cols = 14
+    x, y = -1817000., 3520000.
+    left, right, top = x-100*cols, x+100*cols, y+100*rows
+    streams = [rows//3, 2*rows//3]
+    path = directory/'domain.geojson'
+    path.write_text(json.dumps(mapping(box(left, y, right, top))))
+    constraints = []
+    for row in streams:
+        stream = directory/f'stream-{row}.geojson'
+        stream.write_text(json.dumps(mapping(LineString([(left, y+100*row), (right, y+100*row)]))))
+        constraints.append(str(stream))
+    dem = directory/'flat.tif'
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(32608)
+    with gdal.GetDriverByName('GTiff').Create(str(dem), 10*cols+4, 5*rows+4, 1, gdal.GDT_Float32) as ds:
+        ds.SetGeoTransform((left-40, 20, 0, top+40, 0, -20))
+        ds.SetProjection(srs.ExportToWkt())
+        ds.GetRasterBand(1).Fill(20)
+    task = dict(dem_path=str(dem), mesher_path=backend, max_area=6200, min_area=100,
+                max_tolerance=30, errormetric='rmse', remesh_band_width=260,
+                checkpoint_run='long-seam', constraints=constraints, outer_polygon_shp=str(path))
+    v, t, neighbours = grid(directory, cols, rows)
+    v[:, :2] = (v[:, :2]-v[0, :2])*100 + (left, y)
+    row = (v[:, 1]-y)/100
+    movable = ~np.isin(row, [0, rows, *streams])
+    v[movable, 1] += 11*np.sin(row[movable]*.15 + v[movable, 0]/100)
+    parents = {}
+    for name, bounds in [('tile_a', [left,y,x,top]), ('tile_b', [x,y,right,top])]:
+        staged = directory/'candidate.npz'
+        np.savez(staged, verts=v, tris=t)
+        merge_topology.save(merge_topology.topology_path(staged), merge_topology.geometry_key(staged),
+                            neighbours, merge_topology.summarize(v, t, neighbours, directory))
+        mpi_resume.publish(staged, directory/name, dict(core_bbox=bounds, merge_method='remesh'), task)
+        parents[name] = dict(npz=str(directory/(name+'.npz')), meta=str(directory/(name+'.json')))
+        v[:, 0] += 100*cols
+    return dict(task, **parents)
 
 
 def sample_pss(stop, peak):
@@ -253,13 +303,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument('--synthetic', action='store_true')
+    src.add_argument('--long-seam', type=int, metavar='ROWS', help='Synthetic retained band, 100 m per row')
     src.add_argument('--plan', type=Path, help='Original Mesher *_mpi_checkpoint.json')
     p.add_argument('--left', type=Path, help='First parent NPZ in production merge order')
     p.add_argument('--right', type=Path, help='Second parent NPZ')
     p.add_argument('--resume-from', type=Path, help='Copy compatible key from PREFIX.cavity-pieces; omit for cold merge')
     p.add_argument('--backend', required=True, help='The original native binary for archived retries')
     p.add_argument('--work-dir', required=True, type=Path)
-    p.add_argument('--modes', choices=MODES, nargs='+', default=list(MODES))
+    p.add_argument('--modes', choices=MODES, nargs='+')
     p.add_argument('--target-faces', type=int, default=50000, help='Use production piece size when replaying')
     p.add_argument('--attempts', type=int, default=12, help='Use original value for a saved retry')
     p.add_argument('--max-active-faces', type=int, default=2000000)
@@ -268,8 +319,13 @@ def main():
     args = p.parse_args()
     if args.plan and (not args.left or not args.right):
         p.error('--plan requires --left and --right')
-    if args.synthetic and (args.left or args.right or args.resume_from):
-        p.error('archived inputs and retries cannot be combined with --synthetic')
+    if not args.plan and (args.left or args.right or args.resume_from):
+        p.error('archived inputs and retries require --plan')
+    if args.long_seam is not None and args.long_seam < 3:
+        p.error('--long-seam requires at least three rows for the stream crossings')
+    if args.modes is None:
+        args.modes = (['topology', 'parallel'] if args.long_seam else
+                      [mode for mode in MODES if mode != 'parallel'])
     if min(args.attempts, args.max_active_faces, args.max_vertices, args.target_faces) < 1:
         p.error('resource limits must be positive')
     args.backend = shutil.which(args.backend)
@@ -282,12 +338,16 @@ def main():
         work.mkdir(parents=True, exist_ok=False)
     success = True
     for tolerance in ((20,30) if args.synthetic else (None,)):
-        directory = work/(f'{tolerance}m' if args.synthetic else 'archive')
+        directory = work/(f'{tolerance}m' if args.synthetic else 'long-seam' if args.long_seam else 'archive')
         task = None
         if comm.rank == 0:
             directory.mkdir()
-            task = (synthetic_task(directory/'inputs', args.backend, tolerance)
-                    if args.synthetic else archived_task(args))
+            if args.long_seam:
+                task = long_seam_task(directory/'inputs', args.backend, args.long_seam)
+            elif args.synthetic:
+                task = synthetic_task(directory/'inputs', args.backend, tolerance)
+            else:
+                task = archived_task(args)
         task = comm.bcast(task, root=0)
         for mode in args.modes:
             if not run_case(comm, directory, task, mode, args):

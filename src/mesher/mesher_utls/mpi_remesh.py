@@ -254,7 +254,13 @@ def load_constraints(paths):
 def line_parts(geometry):
     if geometry.is_empty:
         return []
-    if geometry.geom_type in ('LineString', 'LinearRing'):
+    # Shapely geometries are immutable. A large noded patch can already
+    # contain thousands of individual lines, each reusable as it stands.
+    if geometry.geom_type == 'LineString':
+        return [geometry]
+    if geometry.geom_type == 'MultiLineString':
+        return [part for part in geometry.geoms if not part.is_empty]
+    if geometry.geom_type == 'LinearRing':
         return [LineString(geometry.coords)]
     if geometry.geom_type in ('Polygon', 'MultiPolygon'):
         return line_parts(geometry.boundary)
@@ -388,6 +394,13 @@ def _roundoff_owners(chords, edges):
     return sorted(owners)
 
 
+def _boundary_segments(boundary):
+    """Yield actual XY segments, without joining distinct rings at their endpoints."""
+    for ring in line_parts(boundary):
+        xy = list(ring.coords)
+        yield from zip(xy, xy[1:])
+
+
 class _PhysicalBoundary:
     # Keep each physical ring and its precision buffer separately indexed so even components
     # meeting at a single vertex retain their boundaries.
@@ -397,11 +410,30 @@ class _PhysicalBoundary:
         rings = line_parts(domain.boundary)
         epsilon = _coordinate_tolerance(domain)
         self.index = STRtree([*rings, *(ring.buffer(epsilon) for ring in rings)])
+        # A late seam may have a single ring thousands of kilometres long.
+        # A ring's bounding box intersects almost every candidate, so using
+        # only the ring index repeatedly scans the same long line. Most rim
+        # edges are unchanged and most internal edges miss the rim entirely.
+        # Keep the original whole-edge test for splits and close approaches.
+        segments = list(_boundary_segments(domain.boundary))
+        self.exact = {tuple(sorted(edge)) for edge in segments}
+        if segments:
+            xy = np.asarray(segments)
+            # The second epsilon covers rounding when expanding the boxes.
+            lo, hi = xy.min(axis=1) - 2*epsilon, xy.max(axis=1) + 2*epsilon
+            self.near = STRtree(boxes(lo[:, 0], lo[:, 1], hi[:, 0], hi[:, 1]))
+        else:
+            self.near = STRtree([])
 
     # Test the whole candidate edge against individual boundary rings and their buffers. Two
     # endpoints on the physical boundary can still span a cavity.
-    def covers(self, edge):
-        return self.index.query(edge, predicate='covered_by').size > 0
+    def covers(self, edge, key=None):
+        if key is None:
+            key = tuple(sorted(edge.coords))
+        if key in self.exact:
+            return True
+        return (self.near.query(edge).size > 0
+                and self.index.query(edge, predicate='covered_by').size > 0)
 
 
 def split_edge_chain(a, b, adjacent, epsilon=None):
@@ -543,18 +575,20 @@ def _precision_interface_ids(linework, fixed_edges, epsilon):
     """
     if not fixed_edges:
         return np.empty(0, dtype=np.int64)
-    coordinates = np.asarray([(a[:2], b[:2]) for geometry in linework for line in line_parts(geometry)
-                              for a, b in zip(line.coords[:-1], line.coords[1:])])
+
+    def segments_of(lines):
+        # Keep the line index so no synthetic segment connects the end of
+        # one constraint to the beginning of the next. Bulk extraction avoids
+        # two Python/GEOS coordinate conversions per retained edge.
+        xy, ids = get_coordinates(lines, return_index=True)
+        continuous = ids[:-1] == ids[1:]
+        return np.stack((xy[:-1][continuous], xy[1:][continuous]), axis=1), ids[:-1][continuous]
+
+    coordinates, _ = segments_of([line for geometry in linework for line in line_parts(geometry)])
     if not len(coordinates):
         return np.empty(0, dtype=np.int64)
     segments = linestrings(coordinates)
-    fixed_coordinates, owners = [], []
-    for owner, line in enumerate(fixed_edges):
-        for pair in zip(line.coords[:-1], line.coords[1:]):
-            fixed_coordinates.append(pair)
-            owners.append(owner)
-    fixed_coordinates = np.asarray(fixed_coordinates)
-    owners = np.asarray(owners, dtype=np.int64)
+    fixed_coordinates, owners = segments_of(fixed_edges)
     if not len(owners) or not len(segments):
         return np.empty(0, dtype=np.int64)
 
@@ -925,7 +959,11 @@ def _repair_candidate(vertices, retained, provenance, patch, fixed, owners, opti
     patch_v, patch_t = patch
     if len(patch.interfaces) != len(fixed):
         raise PatchError('Backend omitted retained interface lineage; rebuild meshercxx')
-    patch_neighbours = build_neighbours(patch_t, len(patch_v), patch_v)
+    # Both native validation and MPI assembly have already checked this
+    # immutable patch. Reuse that adjacency until a parent is subdivided.
+    patch_neighbours = patch.neighbours
+    if patch_neighbours is None:
+        patch_neighbours = build_neighbours(patch_t, len(patch_v), patch_v)
     pf, ps = np.nonzero(patch_neighbours < 0)
     boundary_owners = {tuple(sorted(patch_t[f, [(s+1)%3, (s+2)%3]])): int(f) for f, s in zip(pf, ps)}
     split, adjacent, seen = {}, {}, set()
@@ -1054,9 +1092,11 @@ def _stitch(retained_v, retained_t, patch_v, patch_t, domain, physical_boundary=
         faces, slots = np.nonzero(old_neighbours < 0)
         changed = []
         for face, slot in zip(faces, slots):
+            if neighbours[face, slot] >= len(kept):
+                continue  # An added face already provides this edge's neighbour.
             edge = result_v[kept[face, [(slot + 1) % 3, (slot + 2) % 3]], :2]
             line = LineString(edge)
-            if not physical_boundary.covers(line) and neighbours[face, slot] < len(kept):
+            if not physical_boundary.covers(line):
                 changed.append(face)
         if changed:
             raise InterfaceChanged(changed)
@@ -1177,41 +1217,46 @@ def merge_cavity(vertices_a, triangles_a, bounds_a, vertices_b, triangles_b, bou
         debug_log(options, f'Remesh attempt {attempt+1}{label}: width={width:g}, retained={len(retained)}, cavity_area={cavity.area:g}')
         fixed, owners = [], []
         cavity_boundary = cavity.boundary
+        # Identical endpoints of one actual segment prove coverage. A long
+        # retained edge can also span several collinear segments, so retain
+        # the GEOS predicate for every other case.
+        segments = {tuple(sorted(edge)) for edge in _boundary_segments(cavity_boundary)} if len(retained) else set()
         for f, coords in _retained_boundary_edges(joined_v, retained, adjacency):
             line = LineString(coords)
-            if not physical_boundary.covers(line) and cavity_boundary.covers(line):
+            key = tuple(sorted(map(tuple, coords)))
+            if not physical_boundary.covers(line, key) and (key in segments or cavity_boundary.covers(line)):
                 fixed.append(line)
                 owners.append(f)
+        del segments
         record['preparation_seconds'] = record.get('preparation_seconds', 0) + (time.perf_counter()-prepare_started)
         attempts_used += 1
         try:
             if mesher is remesh_domain:
                 boundary = _retained_boundary_edges(joined_v, retained, adjacency)
                 patch = None
-                # An island of bad faces can be repaired alongside other
-                # islands while good faces still surround them. Retained
-                # parent IDs are translated back before subdivision below.
-                if (len(retained_ids) and cavity.geom_type == 'MultiPolygon'
-                        and options.get('remesh_parallel_repairs', True) and '_cavity_team' in options
-                        and options['_cavity_team'].comm.size > 1):
+                # Size pieces by faces actually released. A small retry inside
+                # a large retained collar should not introduce dozens of cuts.
+                released = len(joined_t) - len(retained_ids)
+                team = options.get('_cavity_team')
+                large = released > options.get('cavity_target_faces', 50000)
+                if (len(retained_ids) and not cavity.is_empty and (large or cavity.geom_type == 'MultiPolygon')
+                        and options.get('remesh_parallel_repairs', True) and team is not None and team.comm.size > 1):
                     from .parallel_cavity import solve_retained
                     component_started = time.perf_counter()
                     try:
                         patch = solve_retained(cavity, constraints, options, fixed, owners, retained,
-                                               phase_prefix.rstrip(' |'))
+                                               phase_prefix.rstrip(' |'), axis=1-axis, face_count=released)
                     finally:
                         record['retained_parallel_seconds'] = time.perf_counter() - component_started
-                # A fully released seam has no retained lineage. It can also
-                # be split along new artificial cuts negotiated by its workers.
-                if (not len(retained_ids) and '_cavity_team' in options
-                        and len(joined_t) > options['cavity_target_faces'] and not cavity.is_empty):
+                elif not len(retained_ids) and team is not None and large and not cavity.is_empty:
                     from .parallel_cavity import solve
-                    patch = solve(cavity, constraints, options, 1-axis, len(joined_t), phase_prefix.rstrip(' |'))
+                    patch = solve(cavity, constraints, options, 1-axis, released, phase_prefix.rstrip(' |'))
                     if patch is None:
                         report_phase(options, f'{phase_prefix}solving unsplit cavity ({len(joined_t):,} local faces)')
                 if patch is None:
                     patch = mesher(cavity, constraints, options, directory, fixed,
-                                   retained_edges=boundary, disk_coverage=disk_coverage)
+                                   retained_edges=boundary, disk_coverage=disk_coverage,
+                                   return_neighbours=bool(fixed))
             else:
                 patch = mesher(cavity, constraints, options, directory, fixed)
             patch_v, patch_t = patch

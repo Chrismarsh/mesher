@@ -4,9 +4,9 @@ Each artificial cut has one ordered subdivision shared by both incident pieces.
 A worker may discover extra vertices there. Retry just the side missing a point,
 then remove a troublesome cut locally if the two triangulations keep disagreeing.
 Only validated pieces reach the restart cache. The pair's ordinary disk-interface
-check still decides whether the assembled candidate can be published. When
-faces are retained, only independent components are distributed. Their real
-interfaces keep the owner identities needed for local two-sided repair.
+check still decides whether the assembled candidate can be published. Real
+interfaces keep their owner identities across independent components and
+across cuts through a long connected band.
 """
 from collections import defaultdict
 from dataclasses import dataclass
@@ -20,9 +20,10 @@ import zipfile
 import zlib
 
 import numpy as np
-from shapely import STRtree
-from shapely.geometry import LineString, MultiPolygon, box
+from shapely import STRtree, get_coordinates, union_all
 from shapely.errors import GEOSException
+from shapely.geometry import LineString, MultiPolygon, Polygon, box
+from shapely.ops import split
 
 from mesher.mesh_topology import build_neighbours, MeshTopologyError
 from . import mpi_remesh as remesh
@@ -31,8 +32,9 @@ from .mpi_progress import report_phase
 
 @dataclass
 class Piece:
-    # Reclip the original polygon when removing a cut. Unioning clipped halves
-    # would leave an artificial vertex on a formerly straight physical boundary.
+    # Slabs can be reclipped from the original polygon after a cut fails.
+    # For retained bands lo/hi identify the intended positions along the
+    # seam. The actual cut joins two existing vertices and can be oblique.
     source: object
     lo: float
     hi: float
@@ -46,8 +48,8 @@ class PieceJob:
     streams: list
     pins: list
     cache: Path
-    # None identifies an artificial slab. A retained component can have zero
-    # interfaces (an island). Entries map local interface order to parent IDs.
+    # None means no retained mesh. Real interfaces map back to the original
+    # ordered edge IDs even when the piece also has artificial cuts.
     retained: list = None
     epsilon: float = None
 
@@ -110,6 +112,137 @@ def _cuts(pieces):
     return cuts
 
 
+def _retained_pieces(domain, axis, count):
+    """Cut a connected band between existing vertices on opposite banks.
+
+    An evenly spaced slab end can land midway along a retained triangle.
+    Inserting even one such point can force a cascade of subdivisions out
+    into the disk interior. Use the nominal station only to find a nearby
+    pair of vertices. Skip unsuitable cuts rather than change the banks.
+    """
+    xy = np.asarray(domain.exterior.coords)
+    positions = xy[:, axis]
+    lo, hi = positions.min(), positions.max()
+    step = (hi-lo)/count
+    pieces, remainder, start = [], domain, lo
+    for station in np.linspace(lo, hi, count+1)[1:-1]:
+        # Half-open intervals count a vertex on the station once. A folded
+        # coastline may cross it several times; avoid guessing which inlet
+        # is the main channel. Holes are checked by the chord test below.
+        before = positions < station
+        crossing = np.flatnonzero(before[:-1] != before[1:])
+        if len(crossing) != 2:
+            continue
+        left, right = crossing
+        pairs = [(i, j) for i in (left, left+1) for j in (right, right+1)]
+        pairs.sort(key=lambda ij: sum(abs(positions[k]-station) for k in ij))
+        for i, j in pairs:
+            # Disjoint windows prevent crossing or reusing a previous cut.
+            if max(abs(positions[k]-station) for k in (i, j)) >= step/2:
+                continue
+            chord = LineString([xy[i], xy[j]])
+            # The open segment must be strictly inside, with no contacts
+            # along a bank or tangencies to an interior hole.
+            if not chord.length or not chord.relate_pattern(remainder, '1FF******'):
+                continue
+            halves = list(split(remainder, chord).geoms)
+            if len(halves) != 2:
+                continue
+            first, rest = sorted(halves, key=lambda part: part.bounds[axis])
+            if first.bounds[axis] != remainder.bounds[axis] or rest.bounds[axis+2] != hi:
+                continue
+            pieces.append(Piece(domain, start, station, first))
+            remainder, start = rest, station
+            break
+    pieces.append(Piece(domain, start, hi, remainder))
+    return pieces
+
+
+def _assign_interfaces(pieces, cuts, fixed):
+    """Each retained edge must still occur whole on just one piece."""
+    exterior = {}
+    for i, piece in enumerate(pieces):
+        for edge in remesh._boundary_segments(piece.domain.boundary):
+            key = tuple(sorted(edge))
+            if key in cuts:
+                continue
+            if key in exterior:
+                raise remesh.PatchError('Ambiguous exterior edge across cavity pieces')
+            exterior[key] = i
+
+    assigned = [[] for _ in pieces]
+    for owner, line in enumerate(fixed):
+        index = exterior.pop(tuple(sorted(line.coords)), None)
+        if index is None:
+            raise remesh.PatchError('Cannot assign a whole retained edge to one cavity piece')
+        assigned[index].append((owner, line))
+    return assigned
+
+
+def _pinned_domain(domain, pins):
+    """Put agreed subdivisions directly on an oblique artificial chord.
+
+    A rounded midpoint may lie one ULP off the straight chord. Overlaying
+    both as constraints would create a sliver. Both neighbours must instead
+    use the same ordered chain as their boundary. Only the new chords can
+    change; the original exterior segments and holes are left untouched.
+    """
+    extra = {(chain[0], chain[-1]): chain[1:-1] for chain in pins
+             if len(chain) > 2 and all(a != b for a, b in zip(chain[0], chain[-1]))}
+    if not extra:
+        return domain
+    ring = []
+    for a, b in remesh._boundary_segments(domain.exterior):
+        ring.append(a)
+        if (a, b) in extra:
+            ring.extend(extra.pop((a, b)))
+        elif (b, a) in extra:
+            ring.extend(reversed(extra.pop((b, a))))
+    if extra:
+        raise remesh.PatchError('Missing oblique cavity cut')
+    return remesh.polygon_domain(Polygon(ring, domain.interiors))
+
+
+def _ordered_pins(edge, vertices):
+    # On an almost vertical chord, neighbours may round two nearby x
+    # values to the same float. Use the coordinate with the larger span.
+    start, end = edge
+    dim = int(abs(end[1]-start[1]) > abs(end[0]-start[0]))
+    return tuple(sorted(vertices, key=lambda xy: (xy[dim], xy[1-dim]), reverse=start[dim] > end[dim]))
+
+
+def _initial_pins(cuts, tree, constraints, options):
+    """Give both sides a common first approximation to the cut subdivision."""
+    # Use the edge length of an equilateral face at the area limit as a
+    # spacing estimate. Independent bisections otherwise depend on which
+    # side refines first and can force two expensive solves of every piece.
+    # This is only a starting point. Native quality and raster checks can
+    # still request more vertices on either side.
+    area = float(options['max_area'])
+    spacing = math.sqrt(4*area/math.sqrt(3)) if area > 0 else math.inf
+    remaining = options.get('remesh_max_vertices', 500000)
+    pins = {}
+    for edge in cuts:
+        # A clipped stream endpoint may be a ULP off an oblique chord.
+        # Construct the crossing once and preserve it in both boundaries.
+        chord = LineString(edge)
+        vertices = set(edge)
+        for i in tree.query(chord):
+            vertices.update(map(tuple, get_coordinates(chord.intersection(constraints[i]))))
+        chain = _ordered_pins(edge, vertices)
+        agreed = [chain[0]]
+        for a, b in zip(chain, chain[1:]):
+            count = math.ceil(math.dist(a, b)/spacing)
+            # A very small area limit must not cause an unbounded allocation
+            # before the native and aggregate vertex budgets take effect.
+            if 1 < count <= remaining+1:
+                agreed.extend(map(tuple, np.linspace(a, b, count+1)[1:-1].tolist()))
+                remaining -= count-1
+            agreed.append(b)
+        pins[edge] = tuple(agreed)
+    return pins
+
+
 def _solve_piece(job, options):
     """Publish a complete, independently validated native result in one rename."""
     domain, streams, pins, cache = job.domain, job.streams, job.pins, job.cache
@@ -142,9 +275,14 @@ def _solve_piece(job, options):
 
     segments = [LineString([a, b]) for chain in pins for a, b in zip(chain, chain[1:])]
     directory = Path(options['out_prefix']).parent if 'out_prefix' in options else cache.parent
-    fixed = segments if job.retained is None else [line for _, line in job.retained]
+    # The native solver needs both sets of constraints, but only the real
+    # interfaces go back to retained parents. Cut chains are negotiated below.
+    real = [line for _, line in job.retained] if job.retained is not None else []
+    fixed = real + segments
+    if job.retained is not None and pins:
+        domain = _pinned_domain(domain, pins)
     patch = remesh.remesh_domain(domain, streams, options, directory, fixed,
-                                 retained_edges=((i, line.coords) for i, line in enumerate(fixed))
+                                 retained_edges=((i, line.coords) for i, line in enumerate(real))
                                  if job.retained is not None else None, return_constrained_edges=True,
                                  return_neighbours=True, component_epsilon=job.epsilon)
     vertices, triangles = patch
@@ -160,7 +298,7 @@ def _solve_piece(job, options):
     # native children by vertex ID before caching. Its end coordinates must
     # survive exactly; a rounded coordinate is not a neighbour relationship.
     if job.retained is not None:
-        for i, line in enumerate(fixed):
+        for i, line in enumerate(real):
             ids = lineage[i]
             if (len(ids) < 2 or min(ids) < 0 or max(ids) >= len(vertices)
                     or tuple(vertices[ids[0], :2]) != line.coords[0]
@@ -168,7 +306,7 @@ def _solve_piece(job, options):
                     or any((a, b) not in boundary and (b, a) not in boundary for a, b in zip(ids, ids[1:]))):
                 raise remesh.PatchError('Invalid retained component interface')
     chains = []
-    index = 0
+    index = len(real)
     for chain in pins:
         agreed = [chain[0]]
         for a, b in zip(chain, chain[1:]):
@@ -177,8 +315,17 @@ def _solve_piece(job, options):
             if len(ids) < 2 or min(ids) < 0 or max(ids) >= len(vertices):
                 raise remesh.PatchError('Invalid cavity cut vertex IDs')
             xy = list(map(tuple, vertices[ids, :2].tolist()))
-            axis = 0 if a[0] == b[0] else 1
-            if (xy[0] != a or xy[-1] != b or xy != sorted(set(xy)) or any(p[axis] != a[axis] for p in xy)
+            # Chords between existing bank vertices may be oblique. Keep
+            # axis-aligned cuts exact and check monotonicity and collinearity
+            # of an oblique chain within construction roundoff.
+            if a[0] == b[0] or a[1] == b[1]:
+                axis = 0 if a[0] == b[0] else 1
+                valid = xy == sorted(set(xy)) and all(p[axis] == a[axis] for p in xy)
+            else:
+                adjacent = {p: [q] for p, q in zip(xy, xy[1:])}
+                adjacent[b] = []
+                valid = remesh.split_edge_chain(a, b, adjacent, job.epsilon) == xy
+            if (xy[0] != a or xy[-1] != b or not valid
                     or any((j, k) not in boundary and (k, j) not in boundary for j, k in zip(ids, ids[1:]))):
                 raise remesh.PatchError('Invalid cavity cut subdivision')
             agreed.extend(xy[1:])
@@ -190,7 +337,7 @@ def _solve_piece(job, options):
             constrained = np.asarray(patch.constrained_edges or [], dtype=np.int64).reshape(-1, 2)
             np.savez(stream, vertices=vertices, triangles=triangles, chains=json.dumps(chains),
                      boundary=border, constrained=constrained,
-                     interfaces=json.dumps(patch.interfaces if job.retained is not None else []))
+                     interfaces=json.dumps([edge for edge in patch.interfaces if edge['id'] < len(real)]))
             stream.close()
             os.replace(tmp, path)
         finally:
@@ -200,7 +347,9 @@ def _solve_piece(job, options):
 
 def _component_error(job, exc):
     """Marshal the native error evidence without leaking component-local IDs."""
-    if job.retained is not None:
+    # Artificial cuts can create acute sectors and have no real owner.
+    # Remove the cut first. Only an unsplit solve can blame a retained face.
+    if job.retained is not None and not job.pins:
         if isinstance(exc, remesh.PatchPrecisionError):
             if any(i < 0 or i >= len(job.retained) for i in exc.interface_ids):
                 return 'error', 'Native solver returned an unknown retained interface ID'
@@ -330,7 +479,7 @@ def _assemble(paths, domain, constraints, options, retained_ids=None):
         raise remesh.PatchError('Parallel cavity assembly changed the domain')
     if constraints:
         remesh._validate_stream_edges(v, t, neighbours, domain, constraints, np.concatenate(constrained))
-    return remesh.PatchResult(v, t, sorted(interfaces, key=lambda edge: edge['id']), {})
+    return remesh.PatchResult(v, t, sorted(interfaces, key=lambda edge: edge['id']), {}, neighbours=neighbours)
 
 
 def _retained_groups(domain, fixed, owners, retained):
@@ -397,14 +546,39 @@ def _add_native_stats(stats, timings):
             stats[key] += value
 
 
-def solve_retained(domain, constraints, options, fixed, owners, retained, phase):
+def solve_retained(domain, constraints, options, fixed, owners, retained, phase, *, axis=None, face_count=0):
     """Use the current pair's ranks without cutting through any retained edge."""
     try:
-        groups = _retained_groups(domain, fixed, owners, retained)
+        groups = ([(domain, None)] if domain.geom_type == 'Polygon' else
+                  _retained_groups(domain, fixed, owners, retained))
     except GEOSException as exc:
         remesh.debug_log(options, f'Cannot safely partition retained components: {exc}')
         return None
     if not groups:
+        return None
+    target = options.get('cavity_target_faces', 50000)
+    if axis is not None and face_count > target:
+        # A long band can coexist with small islands. Keep coupled defects
+        # together and only subdivide genuinely independent single polygons.
+        pieces = []
+        total_area = domain.area
+        try:
+            for geometry, _ in groups:
+                count = math.ceil((geometry.area / total_area) * face_count / target)
+                # The interface IDs and stream pins describe XY coordinates.
+                # Keep any extra coordinate dimension in the original solver.
+                if count > 1 and geometry.geom_type == 'Polygon' and not geometry.has_z:
+                    pieces.extend(_retained_pieces(geometry, axis, count))
+                else:
+                    pieces.append(Piece(geometry, geometry.bounds[axis], geometry.bounds[axis+2], geometry))
+            if len(pieces) > len(groups):
+                result = _solve_pieces(pieces, domain, constraints, options, axis, phase, fixed)
+                if result is not None:
+                    return result
+        except GEOSException as exc:
+            remesh.debug_log(options, f'Cannot split retained cavity: {exc}')
+    if len(groups) == 1:
+        report_phase(options, f'{phase} | solving unsplit retained cavity ({face_count:,} released faces)')
         return None
     team, cache = options['_cavity_team'], options['_cavity_cache']
     cache.mkdir(parents=True, exist_ok=True)
@@ -449,23 +623,38 @@ def solve(domain, constraints, options, axis, face_count, phase):
     future solve must reproduce on that segment. A result stays eligible as
     long as it already supplies all the pins requested by its neighbours.
     """
-    count = math.ceil(face_count / options['cavity_target_faces'])
+    count = math.ceil(face_count / options.get('cavity_target_faces', 50000))
     try:
         pieces = _pieces(domain, axis, count)
     except (MeshTopologyError, GEOSException) as exc:
         remesh.debug_log(options, f'Cannot partition cavity: {exc}')
         return None
+    return _solve_pieces(pieces, domain, constraints, options, axis, phase)
+
+
+def _solve_pieces(pieces, domain, constraints, options, axis, phase, fixed=None):
+    """Reconcile artificial cuts while retaining the native IDs of real edges."""
     team = options['_cavity_team']
     cache = options['_cavity_cache']
     cache.mkdir(parents=True, exist_ok=True)
     tree = STRtree(constraints)
     cuts = _cuts(pieces)
-    pins = {edge: edge for edge in cuts}
+    pins = (_initial_pins(cuts, tree, constraints, options) if fixed is not None
+            else {edge: edge for edge in cuts})
     rounds = defaultdict(int)
     stats = defaultdict(float)
     hits = 0
     solves = 0
+    peak_ranks = 0
+    assigned = None
+    epsilon = remesh._coordinate_tolerance(domain) if fixed is not None else None
     while len(pieces) > 1:
+        if fixed is not None and assigned is None:
+            try:
+                assigned = _assign_interfaces(pieces, cuts, fixed)
+            except (MeshTopologyError, GEOSException) as exc:
+                remesh.debug_log(options, f'Cannot preserve retained interfaces: {exc}')
+                return None
         edges = [[] for _ in pieces]
         for edge, owners in cuts.items():
             for i in owners:
@@ -476,10 +665,12 @@ def solve(domain, constraints, options, axis, face_count, phase):
                 continue
             streams = [part for k in sorted(tree.query(piece.domain))
                        for part in remesh.line_parts(constraints[k].intersection(piece.domain))]
-            jobs.append(PieceJob(piece.domain, streams, [pins[e] for e in edges[i]], cache))
+            jobs.append(PieceJob(piece.domain, streams, [pins[e] for e in edges[i]], cache,
+                                 assigned[i] if assigned is not None else None, epsilon))
             indices.append(i)
         report_phase(options, f'{phase} | solving {len(jobs)} of {len(pieces)} cavity pieces '
-                             f'on {team.comm.size} ranks')
+                             f'on {min(len(jobs), team.comm.size)} ranks')
+        peak_ranks = max(peak_ranks, min(len(jobs), team.comm.size))
         results = team.map(jobs)
         remove = set()
         observed = {}
@@ -510,14 +701,17 @@ def solve(domain, constraints, options, axis, face_count, phase):
                 if rounds[edge] >= 3:
                     remove.add(i)
                 else:
-                    wanted = tuple(sorted(set(a) | set(b)))
+                    wanted = _ordered_pins(edge, set(a) | set(b))
                     pins[edge] = wanted
                     observed[i] = observed.get(i, False) or a != wanted
                     observed[j] = observed.get(j, False) or b != wanted
             if not remove:
                 if not observed:
                     try:
-                        result = _assemble([piece.result[0] for piece in pieces], domain, constraints, options)
+                        ids = ([[i for i, _ in group] for group in assigned] if assigned is not None else None)
+                        result = _assemble([piece.result[0] for piece in pieces], domain, constraints, options, ids)
+                        if assigned is not None:
+                            result.stats.update(parallel_retained_pieces=len(pieces), retained_parallel_ranks=peak_ranks)
                     except (MeshTopologyError, GEOSException) as exc:
                         if 'Patch vertex budget exceeded' in str(exc):
                             raise
@@ -539,10 +733,22 @@ def solve(domain, constraints, options, axis, face_count, phase):
             j = i
             while j in remove:
                 j += 1
-            next_pieces.append(pieces[i] if i == j else
-                               _slab(pieces[i].source, axis, pieces[i].lo, pieces[j].hi))
+            if i == j:
+                next_pieces.append(pieces[i])
+            elif fixed is None:
+                next_pieces.append(_slab(pieces[i].source, axis, pieces[i].lo, pieces[j].hi))
+            else:
+                # A retained cut joins existing vertices, so erasing the
+                # chord restores the original boundary without new vertices.
+                joined = union_all([piece.domain for piece in pieces[i:j+1]])
+                if joined.geom_type != 'Polygon' or not joined.is_valid:
+                    return None
+                next_pieces.append(Piece(pieces[i].source, pieces[i].lo, pieces[j].hi, joined))
             i = j + 1
         pieces = next_pieces
+        # Reassign owners after coalescing. Unaffected jobs retain their
+        # local ordering and cached chains.
+        assigned = None
         cuts = _cuts(pieces)
         pins = {e: pins.get(e, e) for e in cuts}
         for i, piece in enumerate(pieces):

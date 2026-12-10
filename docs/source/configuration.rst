@@ -809,8 +809,8 @@ If Mesher is used on a cluster to process a large domain, the use of a job sched
     :default: 1
 
     Maximum MPI ranks assigned to one pending tile pair. Set this above 1
-    to distribute a large, fully released seam or independent repairs
-    surrounded by retained faces. Workers use the same configured MPI launch.
+    to distribute large connected seams, including those with retained
+    faces, and independent repair regions. Workers use the configured MPI launch.
     Independent tile pairs take priority and the job stays
     within ``MPI_nworkers``. The coordinator also meshes pieces. Disk
     selection, final validation and archive assembly still run on the
@@ -834,13 +834,15 @@ If Mesher is used on a cluster to process a large domain, the use of a job sched
     :type: int
     :default: 50000
 
-    Approximate input faces per piece when ``mpi_cavity_workers`` exceeds 1.
-    The selected face count determines the desired number of pieces and their
-    area determines how the work is divided. With 330,000 faces and a target
-    of 25,000, a rectangular connected seam starts with 14 pieces. Only the
-    available ranks work simultaneously. Terrain refinement determines the
+    Approximate released faces per piece when ``mpi_cavity_workers`` exceeds 1.
+    Subtract the retained count from the local count in the cavity progress
+    message to estimate work. For example, 330,000 local faces with 300,000
+    retained and a target of 25,000 suggest two pieces. With all 330,000
+    faces released at that target, a rectangular seam starts with 14 pieces.
+    Only the available ranks work simultaneously. Terrain refinement determines the
     output face count. Smaller targets give shorter units of restartable work
-    and add more interfaces to reconcile.
+    and add more interfaces to reconcile. Unsuitable cuts can reduce the
+    number of pieces. Extra ranks beyond the available pieces wait.
 
     Pieces honour the configured physical constraints and refinement criteria.
     Both sides must agree on the exact subdivisions of each artificial cut.
@@ -879,7 +881,13 @@ If Mesher is used on a cluster to process a large domain, the use of a job sched
     cavity components concurrently even if the seam still contains good
     triangles. Components that touch or share a retained parent vertex stay
     together because changing that vertex's neighbourhood can affect both.
-    A single connected repair follows the normal constrained solver.
+    A connected repair above ``mpi_cavity_target_faces`` can also be split
+    along the seam. Each cut must join existing boundary vertices without
+    crossing a hole or splitting a retained edge. Workers reconcile any
+    additional vertices along the cut. If that fails, Mesher removes the
+    cut and retries the adjacent pieces together. Set this option to
+    ``False`` to solve retained repairs serially while still allowing a
+    fully released seam to use multiple ranks.
 
 .. confval:: mpi_remesh_geometric_seam
 

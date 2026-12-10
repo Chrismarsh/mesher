@@ -347,12 +347,31 @@ area sum. The joined mesh still receives a full topology check before
 publication. The merge report separates time in disk coverage, cavity
 solves, interface checks, joining and final validation.
 
-Disjoint repair regions can now use the same MPI team while faces are
-retained. Components sharing an editable neighbourhood are solved together.
-The coordinator translates each worker's edge subdivisions back to the
-original retained edge IDs before accepting a join. The optional geometric
-band and fixed-vertex repair can be tested individually. Changing either
-selects a separate partial-retry cache for the pending pair. Already
+The last few stages may have just one long seam remaining. When
+``mpi_cavity_workers`` gives that pair more than one rank, the coordinator
+can divide a large connected repair between existing boundary vertices.
+This avoids introducing a new vertex in a retained triangle just to divide
+the work. A proposed cut that crosses a hole or touches the boundary along
+its length is skipped. Both workers receive identical stream crossings
+on the cut. Between crossings, Mesher spaces the initial points using
+the side length of an equilateral triangle at the configured maximum area.
+If native refinement adds other points, only pieces missing
+those points need to run again. Persistent disagreement removes the cut
+locally. Validated pieces remain available for restart.
+
+Disjoint repair regions can use the same team. Components sharing an
+editable neighbourhood stay together. The coordinator translates each
+worker's native edge subdivisions back to the original retained edge IDs
+before accepting a join. It still checks coverage, stream connectivity
+and the final disk interface. In ``attempt_stats``, ``parallel_retained_pieces``
+counts the accepted pieces of a split repair, ``retained_parallel_ranks``
+records the peak number of ranks assigned work and ``piece_solves`` includes
+retries. Use ``retained_parallel_seconds`` for wall time. The native timings
+sum the work across ranks, which can exceed wall time.
+
+The optional geometric band and fixed-vertex repair can be tested
+individually. Changing either selects a separate partial-retry cache
+for the pending pair. Already
 completed checkpoints continue to be reusable with ``mesher --resume CONFIG.py``.
 
 Pairwise merges keep unaffected interiors on disk. Before the last seam
@@ -525,6 +544,17 @@ separate parents at 20 m and 30 m with a stream crossing the tile boundary::
    mpirun -n 3 python tests/benchmark_disk_pair.py --synthetic \
        --backend /path/to/meshercxx --work-dir /shared/synthetic-seam-comparison
 
+To isolate a long connected repair, compare serial and parallel repair with
+the same cached parent topology. This example makes a 409.6 km seam with
+irregular triangle edges, two crossing streams and a flat DEM. The 49,152
+released faces give four initial pieces. The test measures wall time from
+opening the prepared pair through publication and reports output angles
+and areas. It excludes MPI launch and fixture creation::
+
+   mpirun -n 4 python tests/benchmark_disk_pair.py --long-seam 4096 \
+       --target-faces 12288 --modes topology parallel \
+       --backend /path/to/meshercxx --work-dir /shared/long-seam
+
 To compare a specific late pair, use the original prepared inputs and the
 two parent archives in their production order. For FABDEM stage 11, row 1,
 column 0, for example::
@@ -541,7 +571,7 @@ and the merge's phase timings. For an interrupted pair, add
 ``--resume-from "$d/FABDEM_mpi_stage10_r1_c0"`` and start with
 ``--modes baseline topology``. Use the production executable and original
 attempt and resource limits so the partial checkpoint matches. A cold run
-compares all six modes from the same starting geometry. Keep the parents
+compares the selected modes from the same starting geometry. Keep the parents
 generated at the requested tolerance since the merge preserves triangles
 outside the seam.
 
