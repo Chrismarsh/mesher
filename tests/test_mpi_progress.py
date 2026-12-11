@@ -1,3 +1,4 @@
+from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -6,13 +7,15 @@ import shutil
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch, MagicMock
 from types import SimpleNamespace
 import subprocess
 
 import cloudpickle
+import numpy as np
 
-from mesher.mesher_utls.mpi_progress import StageProgress, complete_task, report_phase
+from mesher.mesher_utls.mpi_progress import StepProgress, StageProgress, complete_task, report_phase
 
 
 class Terminal(io.StringIO):
@@ -20,6 +23,83 @@ class Terminal(io.StringIO):
     # terminal.
     def isatty(self):
         return True
+
+
+class PreparationProgressTests(unittest.TestCase):
+    def test_batch_heartbeat_keeps_last_completed_batch_on_failure(self):
+        stream = io.StringIO()
+        with patch('mesher.mesher_utls.mpi_progress.time.monotonic', return_value=0.) as clock:
+            with self.assertRaisesRegex(RuntimeError, 'read failed'):
+                with StepProgress('Sampling', 70_000, 'vertices', stream=stream) as step:
+                    step.completed = 32_768
+                    for seconds in (10., 30., 60.):
+                        clock.return_value = seconds
+                        step._render()
+                    raise RuntimeError('read failed')
+        lines = stream.getvalue().splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertIn('32,768/70,000 vertices | elapsed 00:00:30', lines[1])
+        self.assertIn('32,768/70,000 vertices | elapsed 00:01:00', lines[2])
+        self.assertTrue(lines[-1].endswith(' | failed'))
+        self.assertNotIn('\r', stream.getvalue())
+
+    def test_archive_and_external_sort_use_different_units_and_stay_quiet_in_workers(self):
+        from mesher.mesh_store import open_mesh_arrays
+        from mesher.mesh_topology import build_neighbours
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'merged.npz'
+            # Tiny chunks force multiple passes, including a final unpaired run.
+            faces = np.arange(99).reshape(-1, 3)
+            np.savez_compressed(path, verts=np.zeros((99, 2)), tris=faces, extra=[1])
+            with zipfile.ZipFile(path) as archive:
+                size = sum(archive.getinfo(key).file_size for key in ('verts.npy', 'tris.npy'))
+            with redirect_stdout(io.StringIO()) as log:
+                with open_mesh_arrays(path, directory) as (v, t):
+                    expected = build_neighbours(t, len(v))
+                self.assertEqual(log.getvalue(), '')
+                with open_mesh_arrays(path, directory, show_progress=True) as (v, t):
+                    result = build_neighbours(t, len(v), chunk_size=1, show_progress=True)
+            np.testing.assert_array_equal(result, expected)
+            self.assertIn(f'Unpacking merged.npz: {size:,}/{size:,} bytes', log.getvalue())
+            self.assertIn('Sorting face edges: 33/33 faces', log.getvalue())
+            self.assertIn('Merging sorted edges (pass 2): 99/99 edge records', log.getvalue())
+            self.assertIn('Matching face neighbours: 99/99 edge records', log.getvalue())
+
+    def test_triangle_reader_reports_missing_elevations_and_repair_failure(self):
+        from mesher.mesher_cli import load_mesh_from_mesher_files
+
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory) / 'PLGSdem.1'
+            Path(str(prefix) + '.node').write_text('3 2 0 0\n1 0 0\n2 1 0\n3 0 1\n')
+            Path(str(prefix) + '.ele').write_text('1 3 0\n1 1 2 3\n')
+            band = SimpleNamespace(GetNoDataValue=lambda: -9999.)
+            args = (directory + '/', 'dem', None, band, None, True, False)
+            with patch('mesher.mesher_cli.extract_point', side_effect=[2., 3., None]), \
+                    redirect_stdout(io.StringIO()) as log:
+                mesh = load_mesh_from_mesher_files(*args, show_progress=True)
+            self.assertEqual(mesh['mesh']['vertex'][2, 2], 2.5)
+            self.assertIn('Reading Triangle nodes: 3/3 vertices', log.getvalue())
+            self.assertIn('Reading Triangle elements: 1/1 faces', log.getvalue())
+            self.assertIn('Vertices needing elevation repair: 1', log.getvalue())
+            self.assertIn('Repairing missing elevations: 1/1 faces', log.getvalue())
+            with patch('mesher.mesher_cli.extract_point', return_value=None), \
+                    redirect_stdout(io.StringIO()) as log:
+                with self.assertRaisesRegex(RuntimeError, 'invalid nodes after correction= 3'):
+                    load_mesh_from_mesher_files(*args, show_progress=True)
+            self.assertTrue(log.getvalue().endswith(' | failed\n'))
+
+    def test_duplicate_faces_fail_before_reporting_any_elevation_work(self):
+        from mesher.mesher_cli import build_mesh_from_arrays
+        from mesher.mesh_topology import MeshTopologyError
+
+        with redirect_stdout(io.StringIO()) as log:
+            with self.assertRaisesRegex(MeshTopologyError, 'Duplicate triangles'):
+                build_mesh_from_arrays([(0, 0), (1, 0), (0, 1)], [(0, 1, 2), (0, 2, 1)],
+                                       None, None, None, True, False, show_progress=True)
+        last = log.getvalue().splitlines()[-1]
+        self.assertIn('Checking for duplicate faces: 0/2 faces', last)
+        self.assertTrue(last.endswith(' | failed'))
 
 
 class MpiProgressTests(unittest.TestCase):

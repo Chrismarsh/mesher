@@ -1,4 +1,4 @@
-"""Compact parent-side MPI progress without MPI calls from a background thread."""
+"""Parent-side progress for mesh preparation and MPI jobs. The monitor never calls MPI."""
 
 import os
 from pathlib import Path
@@ -42,54 +42,40 @@ def report_phase(options, message):
             pass  # A display failure must not invalidate a mesh.
 
 
-class StageProgress:
-    """Monitor fresh completion markers on the already-required shared filesystem.
+class StepProgress:
+    """Time a local operation, optionally counting completed batches in their natural units.
 
-    A single parent thread counts completion markers in one small directory.
-    A merge launched with one task can also report its current phase. Neither
-    update requires a barrier, a scheduler query or parsing worker logs.
-    Temporary arguments/markers are private to this invocation, so old outputs
-    cannot inflate completion counts. Backend reproduction files are separate.
+    The caller updates one counter after each batch. A separate clock keeps the
+    display alive even during a slow filesystem operation. Only the CLI opts in
+    to preparation output because many MPI workers also use the same helpers.
     """
 
-    # Copy tasks before assigning run-specific marker paths so the caller can reuse its original
-    # task descriptions.
-    def __init__(self, tasks, label, directory=None, stream=None, debug=False, show_phase=False):
-        self.tasks = [dict(task) for task in tasks]
+    def __init__(self, label, total=None, unit='', *, stream=None, debug=False, enabled=True):
         self.label = label
-        self.root = directory or os.getcwd()
-        self.stream = sys.stderr if stream is None else stream
-        self.interactive = self.stream.isatty() and not debug
-        self.show_phase = show_phase and len(self.tasks) == 1
-        self.phase_path = None
+        self.total = total
+        self.unit = unit
+        self.enabled = enabled
+        self.stream = sys.stdout if stream is None else stream
+        self.interactive = enabled and self.stream.isatty() and not debug
         self.completed = 0
-        self._stop = threading.Event()
         self._last_line_length = 0
         self._last_update = None
 
-    # Give this launch its own shared marker directory. A resumed stage must count only tasks
-    # scheduled in this invocation.
     def __enter__(self):
-        self._temporary = tempfile.TemporaryDirectory(prefix='.mesher-progress-', dir=self.root)
-        self.directory = Path(self._temporary.name).resolve()
-        for i, task in enumerate(self.tasks):
-            task['_mpi_progress_file'] = str(self.directory / f'{i}.done')
-        if self.show_phase:
-            # Thousands of concurrent tiles or pairs already advance the task
-            # count. Only a lone merge needs a second signal on shared storage.
-            self.phase_path = self.directory / 'merge.phase'
-            self.tasks[0]['_mpi_phase_file'] = str(self.phase_path)
+        if not self.enabled:
+            return self
+        self._stop = threading.Event()
         self._started = time.monotonic()
         self._render(force=True)
         self._thread = threading.Thread(target=self._monitor, name='mesher-progress', daemon=True)
         self._thread.start()
         return self
 
-    # Count only completion markers. The same directory also holds launch arguments and can be
-    # read while tasks are still running.
     def _count(self):
-        with os.scandir(self.directory) as entries:
-            self.completed = sum(entry.name.endswith('.done') for entry in entries)
+        """Local counts are updated directly. MPI stages poll worker markers here."""
+
+    def _detail(self):
+        return ''
 
     # A terminal can overwrite its last line. A batch log needs occasional newline-delimited
     # updates that remain readable after a long run.
@@ -104,19 +90,20 @@ class StageProgress:
         hours, remainder = divmod(elapsed, 3600)
         minutes, seconds = divmod(remainder, 60)
         duration = f'{hours:02d}:{minutes:02d}:{seconds:02d}'
-        total = len(self.tasks)
-        bar = ''
-        if self.interactive:
-            filled = 20*self.completed//total if total else 20
-            bar = '[' + '#' * filled + '-' * (20-filled) + '] '
-        line = f'{self.label}: {bar}{self.completed}/{total} | elapsed {duration}'
+        line = self.label
+        if self.total is not None:
+            # Snapshot once so the live bar and count refer to the same batch.
+            done, total = self.completed, self.total
+            line += ': '
+            if self.interactive:
+                filled = 20*done//total if total else 20
+                line += '[' + '#' * filled + '-' * (20-filled) + '] '
+            line += f'{done:,}/{total:,} {self.unit}' if self.unit else f'{done}/{total}'
+        line += f' | elapsed {duration}'
         if state:
             line += f' | {state}'
-        elif self.phase_path and self.completed < total:
-            try:
-                line += ' | ' + self.phase_path.read_text(encoding='utf-8')
-            except OSError:
-                pass  # The worker may still be starting or publishing its first phase.
+        else:
+            line += self._detail()
         if self.interactive:
             self.stream.write('\r' + line.ljust(self._last_line_length) + ('\n' if state else ''))
         else:
@@ -125,8 +112,7 @@ class StageProgress:
         self._last_line_length = len(line)
         self._last_update = now
 
-    # Poll from a background thread in the parent process. Workers publish markers without
-    # entering extra MPI calls or barriers.
+    # Keep timing and output off the hot path, including the per-vertex GDAL loop.
     def _monitor(self):
         while not self._stop.wait(1):
             try:
@@ -137,20 +123,63 @@ class StageProgress:
                 # interrupt meshing or replace the actual MPI error.
                 return
 
-    # Join the monitor before deleting its directory. On launcher failure, count actual markers
-    # so the final line shows how many tasks finished.
     def __exit__(self, exc_type, exc, traceback):
+        if not self.enabled:
+            return
         self._stop.set()
         self._thread.join()
         try:
             if exc_type is None:
-                # Successful launcher/Disconnect return confirms every worker
-                # finished, even if NFS directory caches lag the last marker.
-                self.completed = len(self.tasks)
+                # Successful launcher return confirms all work even if shared
+                # filesystem caches lag. On failure keep the actual count.
+                self.completed = self.total
             else:
                 self._count()
             self._render(force=True, state='complete' if exc_type is None else 'failed')
         except OSError:
             pass
+
+
+class StageProgress(StepProgress):
+    """Count fresh completion markers from this MPI launch on shared storage."""
+
+    def __init__(self, tasks, label, directory=None, stream=None, debug=False, show_phase=False):
+        # Assign run-specific marker paths to copies so the caller can reuse its tasks.
+        self.tasks = [dict(task) for task in tasks]
+        super().__init__(label, len(self.tasks), stream=sys.stderr if stream is None else stream,
+                         debug=debug)
+        self.root = directory or os.getcwd()
+        self.show_phase = show_phase and len(self.tasks) == 1
+        self.phase_path = None
+
+    def __enter__(self):
+        # A resumed stage must count only tasks scheduled in this invocation.
+        self._temporary = tempfile.TemporaryDirectory(prefix='.mesher-progress-', dir=self.root)
+        self.directory = Path(self._temporary.name).resolve()
+        for i, task in enumerate(self.tasks):
+            task['_mpi_progress_file'] = str(self.directory / f'{i}.done')
+        if self.show_phase:
+            # Thousands of concurrent pairs already advance the task count.
+            # Only a lone merge needs a second signal on shared storage.
+            self.phase_path = self.directory / 'merge.phase'
+            self.tasks[0]['_mpi_phase_file'] = str(self.phase_path)
+        return super().__enter__()
+
+    def _count(self):
+        with os.scandir(self.directory) as entries:
+            self.completed = sum(entry.name.endswith('.done') for entry in entries)
+
+    def _detail(self):
+        if self.phase_path and self.completed < self.total:
+            try:
+                return ' | ' + self.phase_path.read_text(encoding='utf-8')
+            except OSError:
+                pass  # The worker may still be starting or publishing its first phase.
+        return ''
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            # Stop polling before removing the directory, including on launcher failure.
+            super().__exit__(exc_type, exc, traceback)
         finally:
             self._temporary.cleanup()

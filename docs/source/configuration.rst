@@ -963,10 +963,33 @@ Timing output
 -------------
 
 Mesher reports preprocessing, meshing (or mesh reuse), mesh preparation,
-parameterization and export separately. Mesh preparation includes topology
-validation and elevation sampling. Parameterization also reports shared-input
-writing, MPI worker execution (including launch overhead) and result collection.
-Those three times are included in the overall parameterization duration.
+parameterization and export separately. Preprocessing includes the times shown
+for the DEM, parameter rasters and domain boundary.
+
+For an MPI mesh, ``Mesh reuse took`` measures locating the saved archive and
+checking its metadata. Reading the arrays and preparing them for the current
+DEM happen afterwards. The CLI reports this work on standard output by default,
+including on fresh and resumed runs. A terminal refreshes the current line
+every second. Redirected output and PBS logs get a line at the start and end
+of each operation and an update every 30 seconds during longer operations.
+For example, a DEM sampling pass can produce the following lines::
+
+   Sampling DEM elevations: 0/3,243,601 vertices | elapsed 00:00:00
+   Sampling DEM elevations: 2,785,280/3,243,601 vertices | elapsed 00:00:30
+   Sampling DEM elevations: 3,243,601/3,243,601 vertices | elapsed 00:00:34 | complete
+   Vertices needing elevation repair: 0
+
+Elapsed time starts over for each operation. Archive counts use uncompressed
+bytes. Neighbour construction sorts three edge records per face, so each pass
+over the sorted files counts both owners of a shared edge. The boundary check
+shows elapsed time while it builds and queries its spatial index. Elevation
+sampling counts vertices in completed batches. If any samples are missing,
+Mesher visits faces in order to propagate valid heights. It skips this pass
+when all vertices already have elevations.
+
+Parameterization also reports shared-input writing, MPI worker execution
+(including launch overhead) and result collection. Those three times are
+included in the overall parameterization duration.
 
 ``Total run took`` covers configuration loading through completed exports.
 The older ``Total time took`` message measured only parameterization and should

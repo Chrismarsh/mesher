@@ -97,6 +97,24 @@ write_vtu = write_shp = False
             cli.main()
             return log.getvalue()
 
+    def test_mesh_reuse_reports_preparation_before_parameterization(self):
+        # Start with a completed archive and default logging. The reuse timer
+        # covers the metadata check, so the expensive passes must follow it.
+        self.output.mkdir(parents=True)
+        self.config.write_text(self.config.read_text() + 'reuse_mesh = True\n')
+        vertices = np.array([[0., 0.], [1., 0.], [1., 1.], [0., 1.]]) + [500010, 6999990]
+        np.savez(self.output / 'dem_mpi_tile_0.npz', verts=vertices, tris=[[0, 1, 2], [0, 2, 3]])
+        (self.output / 'dem_mpi_tile_0.json').write_text('{"merge_method":"remesh"}')
+        with patch.object(cli, '_repair_elevations', side_effect=AssertionError('unnecessary repair')):
+            log = self.run_cli()
+        self.assertEqual(self.ran, [])
+        messages = ['Mesh reuse took', 'Unpacking dem_mpi_tile_0.npz', '4 vertices and 2 faces',
+                    'Copying connectivity', 'Validating mesh geometry', 'Matching face neighbours',
+                    'Checking mesh boundary', 'Sampling DEM elevations: 4/4 vertices',
+                    'Vertices needing elevation repair: 0', 'Mesh preparation took', 'Computing parameters']
+        offsets = [log.index(message) for message in messages]
+        self.assertEqual(offsets, sorted(offsets))
+
     # Interrupt a merge stage, then replace a leaf. Only unfinished work and descendants of the
     # new leaf should need another solve.
     def test_restarts_mid_stage_and_after_replaced_leaf(self):

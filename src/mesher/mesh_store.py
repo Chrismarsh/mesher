@@ -4,7 +4,6 @@ from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import struct
 import tempfile
@@ -14,6 +13,7 @@ import zipfile
 import numpy as np
 
 from .mesh_topology import MeshTopologyError
+from .mesher_utls.mpi_progress import StepProgress
 
 # This row count trades sequential I/O against temporary array size. Changing
 # it moves the boundaries between reads and writes without changing face IDs.
@@ -55,7 +55,7 @@ def copy_array(path, source, dtype=None):
 
 
 @contextmanager
-def open_mesh_arrays(path, directory=None):
+def open_mesh_arrays(path, directory=None, *, show_progress=False):
     """Unpack old and current NPZ files incrementally, then map their NPY members.
 
     np.load(..., mmap_mode=...) does not map NPZ members. Explicit extraction
@@ -64,11 +64,21 @@ def open_mesh_arrays(path, directory=None):
     with tempfile.TemporaryDirectory(prefix='mesh-arrays-', dir=directory) as work:
         arrays = {}
         with zipfile.ZipFile(path) as archive:
-            for key in ('verts', 'tris'):
-                target = Path(work) / (key + '.npy')
-                with archive.open(key + '.npy') as source, target.open('wb') as out:
-                    shutil.copyfileobj(source, out, length=1024 * 1024)
-                arrays[key] = np.load(target, mmap_mode='r', allow_pickle=False)
+            # Count bytes actually written, so compressed archives and archives
+            # with extra members report the same work for the same two arrays.
+            keys = ('verts', 'tris')
+            size = sum(archive.getinfo(key + '.npy').file_size for key in keys)
+            name = Path(archive.filename).name if archive.filename else 'mesh archive'
+            with StepProgress(f'Unpacking {name}', size, 'bytes', enabled=show_progress) as step:
+                for key in keys:
+                    target = Path(work) / (key + '.npy')
+                    with archive.open(key + '.npy') as source, target.open('wb') as out:
+                        while True:
+                            block = source.read(1024 * 1024)
+                            if not block:
+                                break
+                            step.completed += out.write(block)
+                    arrays[key] = np.load(target, mmap_mode='r', allow_pickle=False)
         try:
             yield arrays['verts'], arrays['tris']
         finally:

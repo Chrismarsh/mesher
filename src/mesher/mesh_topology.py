@@ -11,6 +11,8 @@ import tempfile
 
 import numpy as np
 
+from .mesher_utls.mpi_progress import StepProgress
+
 
 class MeshTopologyError(ValueError):
     """The mesh cannot represent a valid triangular neighbour graph."""
@@ -98,7 +100,7 @@ def _merged_edge_blocks(paths, block_size):
                 yield runs[0][start:start+block_size]
 
 
-def _match_edge_runs(paths, neighbours, directory, block_size):
+def _match_edge_runs(paths, neighbours, directory, block_size, show_progress=False):
     """Pair owners across runs without visiting every edge in a Python loop."""
     # Limit open files even when a late MPI stage has hundreds of runs. Each
     # remaining file gets at least one record in a merge block.
@@ -106,44 +108,40 @@ def _match_edge_runs(paths, neighbours, directory, block_size):
     generation = 0
     while len(paths) > fan_in:
         next_paths = []
-        for start in range(0, len(paths), fan_in):
-            group = paths[start:start+fan_in]
-            if len(group) == 1:
-                next_paths.extend(group)
-                continue
-            path = os.path.join(directory, f'merged-{generation}-{start}')
-            with open(path, 'wb') as output:
-                for block in _merged_edge_blocks(group, block_size):
-                    block.tofile(output)
-            for old in group:
-                os.unlink(old)
-            next_paths.append(path)
+        # Each face contributes three records, including both owners of a
+        # shared edge. Each external sort pass handles that full set again.
+        with StepProgress(f'Merging sorted edges (pass {generation+1})', neighbours.size,
+                          'edge records', enabled=show_progress) as step:
+            for start in range(0, len(paths), fan_in):
+                group = paths[start:start+fan_in]
+                if len(group) == 1:
+                    next_paths.extend(group)
+                    continue
+                path = os.path.join(directory, f'merged-{generation}-{start}')
+                with open(path, 'wb') as output:
+                    for block in _merged_edge_blocks(group, block_size):
+                        block.tofile(output)
+                        step.completed += len(block)
+                for old in group:
+                    os.unlink(old)
+                next_paths.append(path)
         paths = next_paths
         generation += 1
 
-    tail = np.empty(0, dtype=EDGE_DTYPE)
-    for block in _merged_edge_blocks(paths, block_size):
-        # A pair or a non-manifold triple can straddle a block boundary.
-        # Rechecking the last two records also covers successive one-record blocks.
-        edges = np.concatenate((tail, block))
-        _match_sorted_edges(edges, neighbours)
-        tail = edges[-2:].copy()
+    with StepProgress('Matching face neighbours', neighbours.size, 'edge records',
+                      enabled=show_progress) as step:
+        tail = np.empty(0, dtype=EDGE_DTYPE)
+        for block in _merged_edge_blocks(paths, block_size):
+            # A pair or a non-manifold triple can straddle a block boundary.
+            # Rechecking the last two records also covers successive one-record blocks.
+            edges = np.concatenate((tail, block))
+            _match_sorted_edges(edges, neighbours)
+            tail = edges[-2:].copy()
+            step.completed += len(block)  # The carried tail has already been counted.
 
 
-def build_neighbours(elements, nvertex, vertices=None, chunk_size=DEFAULT_CHUNK_SIZE,
-                     output_path=None, temporary_directory=None):
-    """Return an int64 (N, 3) table, rejecting invalid triangle topology.
-
-    chunk_size bounds the number of triangles sorted in memory at once.
-    An output_path keeps the neighbour table on disk. Edge sorting and geometry
-    checks use bounded batches; temporary_directory selects the scratch volume.
-    """
-    triangles = integer_rows(elements, 'elem')
-    if not len(triangles):
-        raise MeshTopologyError('Mesh has no triangles')
-    if not isinstance(chunk_size, (int, np.integer)) or chunk_size < 1:
-        raise ValueError('chunk_size must be a positive integer')
-    chunk_size = int(chunk_size)  # Three edge records per face can overflow a narrow NumPy scalar.
+def _check_geometry(triangles, nvertex, vertices, chunk_size, step):
+    """Reject malformed faces before allocating the neighbour table or sorting any edges."""
     if triangles.min() < 0 or triangles.max() >= nvertex:
         raise MeshTopologyError(f'elem contains a vertex index outside [0, {nvertex})')
     positions = None
@@ -166,26 +164,54 @@ def build_neighbours(elements, nvertex, vertices=None, chunk_size=DEFAULT_CHUNK_
             degenerate = np.abs(p - q) <= 16 * np.finfo(float).eps * (np.abs(p) + np.abs(q))
             if degenerate.any():
                 raise MeshTopologyError(f'Triangle {start + np.flatnonzero(degenerate)[0]} has zero or numerically degenerate area')
+        step.completed = start + len(block)
+
+
+def build_neighbours(elements, nvertex, vertices=None, chunk_size=DEFAULT_CHUNK_SIZE,
+                     output_path=None, temporary_directory=None, *, show_progress=False):
+    """Return an int64 (N, 3) table, rejecting invalid triangle topology.
+
+    chunk_size bounds the number of triangles sorted in memory at once.
+    An output_path keeps the neighbour table on disk. Edge sorting and geometry
+    checks use bounded batches; temporary_directory selects the scratch volume.
+    """
+    triangles = integer_rows(elements, 'elem')
+    if not len(triangles):
+        raise MeshTopologyError('Mesh has no triangles')
+    if not isinstance(chunk_size, (int, np.integer)) or chunk_size < 1:
+        raise ValueError('chunk_size must be a positive integer')
+    chunk_size = int(chunk_size)  # Three edge records per face can overflow a narrow NumPy scalar.
+    with StepProgress('Validating mesh geometry', len(triangles), 'faces', enabled=show_progress) as step:
+        _check_geometry(triangles, nvertex, vertices, chunk_size, step)
 
     neighbours = (np.empty(triangles.shape, dtype=np.int64) if output_path is None else
                   np.lib.format.open_memmap(output_path, mode='w+', dtype=np.int64, shape=triangles.shape))
     neighbours[:] = -1
     if len(triangles) <= chunk_size:
-        _match_sorted_edges(_edge_records(triangles, 0), neighbours)
+        with StepProgress('Matching face neighbours', neighbours.size, 'edge records', enabled=show_progress):
+            _match_sorted_edges(_edge_records(triangles, 0), neighbours)
     else:
         with tempfile.TemporaryDirectory(prefix='mesher-edges-', dir=temporary_directory) as directory:
             paths = []
-            for start in range(0, len(triangles), chunk_size):
-                path = os.path.join(directory, str(start))
-                _edge_records(triangles[start:start + chunk_size], start).tofile(path)
-                paths.append(path)
-            _match_edge_runs(paths, neighbours, directory, 3 * chunk_size)
+            with StepProgress('Sorting face edges', len(triangles), 'faces', enabled=show_progress) as step:
+                for start in range(0, len(triangles), chunk_size):
+                    path = os.path.join(directory, str(start))
+                    block = triangles[start:start + chunk_size]
+                    _edge_records(block, start).tofile(path)
+                    paths.append(path)
+                    step.completed = start + len(block)
+            _match_edge_runs(paths, neighbours, directory, 3 * chunk_size, show_progress)
 
-    for start in range(0, len(neighbours), chunk_size):
-        block = neighbours[start:start + chunk_size]
-        duplicates = ((block[:, 0] >= 0) & ((block[:, 0] == block[:, 1]) | (block[:, 0] == block[:, 2]))) | ((block[:, 1] >= 0) & (block[:, 1] == block[:, 2]))
-        if duplicates.any():
-            raise MeshTopologyError(f'Duplicate triangles involving face {start + np.flatnonzero(duplicates)[0]}')
+    with StepProgress('Checking for duplicate faces', len(neighbours), 'faces', enabled=show_progress) as step:
+        for start in range(0, len(neighbours), chunk_size):
+            block = neighbours[start:start + chunk_size]
+            # A repeated neighbour across two different edges identifies a
+            # duplicate triangle. Multiple open slots (-1) are legitimate.
+            a, b, c = block.T
+            duplicates = ((a >= 0) & ((a == b) | (a == c))) | ((b >= 0) & (b == c))
+            if duplicates.any():
+                raise MeshTopologyError(f'Duplicate triangles involving face {start + np.flatnonzero(duplicates)[0]}')
+            step.completed = start + len(block)
     return neighbours
 
 

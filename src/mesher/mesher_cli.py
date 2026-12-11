@@ -47,7 +47,7 @@ from .mesh_store import (BATCH_SIZE, batches, disk_array, copy_array, open_mesh_
 from .mesh_topology import (MeshTopologyError, integer_rows, build_neighbours,
                             boundary_subdivisions)
 from .mesher_utls.raster_utils import fill_nodata
-from .mesher_utls.mpi_progress import StageProgress
+from .mesher_utls.mpi_progress import StageProgress, StepProgress
 
 gdal.UseExceptions()  # Enable exception support
 ogr.UseExceptions()  # Enable exception support
@@ -204,7 +204,9 @@ def _run(configfile, resume, resources):
     else:
         output_file_name = '_projected.tif'
 
+    dem_started = time.perf_counter()
     if not resume:
+        print('Projecting DEM', flush=True)
         project_dem(src_ds, dem_filename, base_dir + base_name + output_file_name, gdal_prefix,
                     extent, clip_to_shp, srs_out, fill_holes)
 
@@ -231,7 +233,7 @@ def _run(configfile, resume, resources):
     # DEM smoothing passes
     if do_smoothing and not resume:
         for itr in range(max_smooth_iter):
-
+            print(f'Smoothing DEM (pass {itr + 1}/{max_smooth_iter})', flush=True)
             in_name = base_dir + base_name + '_projected_%d.tif' % itr
             out_name = base_dir + base_name + '_projected_%d.tif' % (itr + 1)
 
@@ -273,12 +275,16 @@ def _run(configfile, resume, resources):
     xmax = xmin + pixel_width * src_ds.RasterXSize
     ymin = ymax + pixel_height * src_ds.RasterYSize  # pixel_height is negative
 
+    print(f'DEM preparation took {time.perf_counter() - dem_started:.2f} s', flush=True)
+    harmonizing_started = time.perf_counter()
     total_weights_param, use_weights_param = regularize_inputs(parameter_dir, gdal_prefix, parameter_files,
                                                                pixel_height, pixel_width,
                                                                srs_out, xmax, xmin, ymax, ymin, fill_holes,
                                                                MPI_exec_str, MPI_nworkers, 'resume' if resume else reuse_projected_parameters,
                                                                nworkers_gdal, getattr(X, 'MPI_gdal_exec_str', None),
                                                                prepared=previous['recipe']['parameters'] if previous else None)
+    if parameter_files:
+        print(f'Parameter raster preparation took {time.perf_counter() - harmonizing_started:.2f} s', flush=True)
 
     total_weights_ic, use_weights_ic = 0, False
 
@@ -308,10 +314,12 @@ def _run(configfile, resume, resources):
             stem = Path(data['file']).stem
             data['filename'] = base_dir + ('clip_' if buffered else '') + 'constraint_' + stem + '.geojson'
     else:
+        domain_started = time.perf_counter()
         outputBufferfn, poly_file = prepare_domain_files(base_dir, base_name, plgs_shp, src_ds, dem,
             gdal_prefix, srs_out, wkt_out, simplify, simplify_tol, no_simplify_buffer, bufferDist, constraints)
+        print(f'Domain preparation took {time.perf_counter() - domain_started:.2f} s', flush=True)
 
-    print(f'Preprocessing took {time.perf_counter() - run_started:.2f} s')
+    print(f'Preprocessing took {time.perf_counter() - run_started:.2f} s', flush=True)
     meshing_started = time.perf_counter()
     final_npz_path = None
     if mpi_mesh and reuse_mesh:
@@ -380,7 +388,7 @@ def _run(configfile, resume, resources):
             subprocess.check_call(execstr, shell=True)
 
     mesh_action = 'Mesh reuse' if reuse_mesh else 'Meshing'
-    print(f'{mesh_action} took {time.perf_counter() - meshing_started:.2f} s')
+    print(f'{mesh_action} took {time.perf_counter() - meshing_started:.2f} s', flush=True)
     mesh_preparation_started = time.perf_counter()
 
     # some paramters we want to use to constrain the mesh but don't actually want in the output. This let's use
@@ -398,20 +406,22 @@ def _run(configfile, resume, resources):
         if mpi_mesh:
             if final_npz_path is None:
                 raise RuntimeError('mpi_mesh=True but no stitched mesh was produced')
-            with open_mesh_arrays(final_npz_path, preparation_dir) as (verts, tris):
+            with open_mesh_arrays(final_npz_path, preparation_dir, show_progress=True) as (verts, tris):
                 mesh = build_mesh_from_arrays(verts, tris, src_ds, dem, srs, is_geographic, verbose,
-                                              directory=preparation_dir)
+                                              directory=preparation_dir, show_progress=True)
         else:
             mesh = load_mesh_from_mesher_files(base_dir, base_name, src_ds, dem, srs,
-                                               is_geographic, verbose, directory=preparation_dir)
+                                               is_geographic, verbose, directory=preparation_dir, show_progress=True)
 
-        print(f'Mesh preparation took {time.perf_counter() - mesh_preparation_started:.2f} s')
+        print(f'Mesh preparation took {time.perf_counter() - mesh_preparation_started:.2f} s', flush=True)
         ics = {key: [] for key in initial_conditions}
 
         gt = src_ds.GetGeoTransform()
 
 
-        print('Computing parameters and initial conditions')
+        ranks = 'rank' if MPI_nworkers == 1 else 'ranks'
+        print(f'Computing parameters and initial conditions for {mesh["mesh"]["nelem"]:,} faces '
+              f'with {MPI_nworkers} MPI {ranks}', flush=True)
 
         # prepare the meta data bundle so the parallel ranks can produce their subset to work on in parallel
         start_time = time.perf_counter()
@@ -520,6 +530,7 @@ def project_dem(src_ds, dem_filename, output, gdal_prefix, extent, clip_to_shp, 
 # the boundary and feature lines consumed by the backend.
 def prepare_domain_files(base_dir, base_name, plgs_shp, src_ds, dem, gdal_prefix, srs_out, wkt_out,
                          simplify, simplify_tol, no_simplify_buffer, bufferDist, constraints):
+    print('Building the DEM mask', flush=True)
     # Create a mask raster that has a uniform value for all cells read all elevation data. Might be worth changing to
     # the for-loop approach we use below so we don't have to read in all into ram. some raster
     Z = dem.ReadAsArray()
@@ -547,7 +558,8 @@ def prepare_domain_files(base_dir, base_name, plgs_shp, src_ds, dem, gdal_prefix
     #                                                                        base_dir +
     #                                                                        plgs_shp)], shell=True)
 
-    gdal_polygonize(tmp_raster, tmp_raster, base_dir + plgs_shp)
+    with StepProgress('Polygonizing the DEM mask'):
+        gdal_polygonize(tmp_raster, tmp_raster, base_dir + plgs_shp)
 
     driver = ogr.GetDriverByName('ESRI Shapefile')
     dataSource = driver.Open(base_dir + plgs_shp, 1)
@@ -672,7 +684,7 @@ def prepare_domain_files(base_dir, base_name, plgs_shp, src_ds, dem, gdal_prefix
         with open(outname + '.geojson') as f:
             constraints[key]['file'] = json.load(f)
 
-    print('Converting polygon to linestring')
+    print('Converting polygon to linestring', flush=True)
     exec_string = '%sogr2ogr -overwrite %s %s  -nlt LINESTRING' % (
         gdal_prefix, base_dir + 'line_' + plgs_shp, outputBufferfn)
 
@@ -1345,8 +1357,11 @@ def mpi_final_npz_name(base_name, rows, cols):
     return f'{base_name}_mpi_{suffix}.npz'
 
 
-def build_mesh_from_arrays(verts_xy, tris, src_ds, dem, srs, is_geographic, verbose, directory=None):
+def build_mesh_from_arrays(verts_xy, tris, src_ds, dem, srs, is_geographic, verbose, directory=None,
+                           *, show_progress=False):
     """Keep one numeric representation; sample and repair elevations in place."""
+    if show_progress:
+        print(f'Preparing mesh with {len(verts_xy):,} vertices and {len(tris):,} faces', flush=True)
     verts_xy = np.asarray(verts_xy, dtype=float)
     tris = integer_rows(tris, 'elem')
     # Use the same row layout in RAM and on disk so neighbour construction and elevation
@@ -1354,35 +1369,37 @@ def build_mesh_from_arrays(verts_xy, tris, src_ds, dem, srs, is_geographic, verb
     def allocate(name, shape, dtype):
         return (np.empty(shape, dtype=dtype) if directory is None else
                 disk_array(os.path.join(directory, name + '.npy'), shape, dtype))
-    elements = allocate('elements', tris.shape, np.int64)
-    for lo, hi in batches(len(tris)):
-        elements[lo:hi] = tris[lo:hi]
-    neighbours = build_neighbours(elements, len(verts_xy), verts_xy, chunk_size=32768,
+    with StepProgress('Copying connectivity', len(tris), 'faces', enabled=show_progress) as step:
+        elements = allocate('elements', tris.shape, np.int64)
+        for lo, hi in batches(len(tris)):
+            elements[lo:hi] = tris[lo:hi]
+            step.completed = hi
+    neighbours = build_neighbours(elements, len(verts_xy), verts_xy, chunk_size=BATCH_SIZE,
         output_path=None if directory is None else os.path.join(directory, 'neighbours.npy'),
-        temporary_directory=directory)
-    with tempfile.TemporaryDirectory(dir=directory) as work:
-        check_boundary_geometry(verts_xy, elements, neighbours, work)
-    vertices = allocate('vertices', (len(verts_xy), 3), float)
-    invalid = allocate('invalid-elevations', (len(verts_xy),), bool)
-    for lo, hi in batches(len(vertices)):
-        vertices[lo:hi, :2] = verts_xy[lo:hi, :2]
-        for i in range(lo, hi):
-            z = extract_point(src_ds, float(vertices[i, 0]), float(vertices[i, 1]))
-            invalid[i] = z is None or z == dem.GetNoDataValue() or not np.isfinite(z)
-            vertices[i, 2] = np.nan if invalid[i] else z
-    # Preserve the original ordered, one-pass propagation through face vertices.
-    for lo, hi in batches(len(elements)):
-        for tri in elements[lo:hi]:
-            for vid in tri:
-                if invalid[vid]:
-                    valid = tri[~invalid[tri]]
-                    if len(valid):
-                        vertices[vid, 2] = vertices[valid, 2].mean()
-                        invalid[vid] = False
-    count = sum(np.count_nonzero(invalid[lo:hi]) for lo, hi in batches(len(invalid)))
-    if count:
-        raise RuntimeError(f'Length of invalid nodes after correction= {count}. '
-                           'An entire triangle may lie outside the DEM; try reducing simplify_tol.')
+        temporary_directory=directory, show_progress=show_progress)
+    # The boundary index is built during the check. Counting its entries up
+    # front just for a progress bar would require another scan of every face.
+    with StepProgress('Checking mesh boundary', enabled=show_progress):
+        with tempfile.TemporaryDirectory(dir=directory) as work:
+            check_boundary_geometry(verts_xy, elements, neighbours, work)
+    with StepProgress('Sampling DEM elevations', len(verts_xy), 'vertices', enabled=show_progress) as step:
+        vertices = allocate('vertices', (len(verts_xy), 3), float)
+        invalid = allocate('invalid-elevations', (len(verts_xy),), bool)
+        missing = 0
+        for lo, hi in batches(len(vertices)):
+            vertices[lo:hi, :2] = verts_xy[lo:hi, :2]
+            for i in range(lo, hi):
+                z = extract_point(src_ds, float(vertices[i, 0]), float(vertices[i, 1]))
+                invalid[i] = z is None or z == dem.GetNoDataValue() or not np.isfinite(z)
+                vertices[i, 2] = np.nan if invalid[i] else z
+            # Count while this batch is resident. A complete DEM needs no
+            # traversal of the face table to propagate missing heights.
+            missing += np.count_nonzero(invalid[lo:hi])
+            step.completed = hi
+    if show_progress:
+        print(f'Vertices needing elevation repair: {missing:,}', flush=True)
+    if missing:
+        _repair_elevations(vertices, elements, invalid, show_progress)
     m = dict(vertex=vertices, elem=elements, neigh=neighbours, nvertex=len(vertices),
              nelem=len(elements), is_geographic=is_geographic)
     if not is_geographic:
@@ -1390,7 +1407,26 @@ def build_mesh_from_arrays(verts_xy, tris, src_ds, dem, srs, is_geographic, verb
     return {'mesh': m}
 
 
-def load_mesh_from_mesher_files(base_dir, base_name, src_ds, dem, srs, is_geographic, verbose, directory=None):
+def _repair_elevations(vertices, elements, invalid, show_progress):
+    """A repaired height can supply the next face, so preserve the original face order."""
+    with StepProgress('Repairing missing elevations', len(elements), 'faces', enabled=show_progress) as step:
+        for lo, hi in batches(len(elements)):
+            for tri in elements[lo:hi]:
+                for vid in tri:
+                    if invalid[vid]:
+                        valid = tri[~invalid[tri]]
+                        if len(valid):
+                            vertices[vid, 2] = vertices[valid, 2].mean()
+                            invalid[vid] = False
+            step.completed = hi
+        count = sum(np.count_nonzero(invalid[lo:hi]) for lo, hi in batches(len(invalid)))
+        if count:
+            raise RuntimeError(f'Length of invalid nodes after correction= {count}. '
+                               'An entire triangle may lie outside the DEM; try reducing simplify_tol.')
+
+
+def load_mesh_from_mesher_files(base_dir, base_name, src_ds, dem, srs, is_geographic, verbose,
+                                directory=None, *, show_progress=False):
     """Read Triangle text files directly into numeric backing arrays."""
     # Strip trailing comments and skip blank lines as records are read. The caller can consume
     # the Triangle header to size a mapping and stream the remaining rows into it.
@@ -1405,24 +1441,28 @@ def load_mesh_from_mesher_files(base_dir, base_name, src_ds, dem, srs, is_geogra
         nv = int(next(nodes)[0])
         vertices = disk_array(os.path.join(work, 'vertices.npy'), (nv, 3))
         count = 0
-        for count, fields in enumerate(nodes, 1):
-            if int(fields[0]) != count or count > nv:
-                raise MeshTopologyError('Unexpected node ID in Triangle output')
-            vertices[count-1] = (float(fields[1]), float(fields[2]), 0)
-        if count != nv:
-            raise MeshTopologyError('Truncated Triangle node file')
+        with StepProgress('Reading Triangle nodes', nv, 'vertices', enabled=show_progress) as step:
+            for count, fields in enumerate(nodes, 1):
+                if int(fields[0]) != count or count > nv:
+                    raise MeshTopologyError('Unexpected node ID in Triangle output')
+                vertices[count-1] = (float(fields[1]), float(fields[2]), 0)
+                step.completed = count
+            if count != nv:
+                raise MeshTopologyError('Truncated Triangle node file')
         faces = rows(base_dir + 'PLGS' + base_name + '.1.ele')
         nt = int(next(faces)[0])
         elements = disk_array(os.path.join(work, 'elements.npy'), (nt, 3), np.int64)
         count = 0
-        for count, fields in enumerate(faces, 1):
-            if int(fields[0]) != count or count > nt:
-                raise MeshTopologyError('Unexpected face ID in Triangle output')
-            elements[count-1] = [int(v)-1 for v in fields[1:4]]
-        if count != nt:
-            raise MeshTopologyError('Truncated Triangle element file')
+        with StepProgress('Reading Triangle elements', nt, 'faces', enabled=show_progress) as step:
+            for count, fields in enumerate(faces, 1):
+                if int(fields[0]) != count or count > nt:
+                    raise MeshTopologyError('Unexpected face ID in Triangle output')
+                elements[count-1] = [int(v)-1 for v in fields[1:4]]
+                step.completed = count
+            if count != nt:
+                raise MeshTopologyError('Truncated Triangle element file')
         return build_mesh_from_arrays(vertices, elements, src_ds, dem, srs, is_geographic,
-                                      verbose, directory=directory)
+                                      verbose, directory=directory, show_progress=show_progress)
 
 
 # Send one shared task manifest to the stage's workers. On resume its size reflects the pending
