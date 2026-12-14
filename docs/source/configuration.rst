@@ -291,12 +291,31 @@ use the existing ``.ic`` output. Shapefile and VTU output have separate switches
    :default: 1
 
 At 1, export faces in their original order. For CHM's ``partition`` tool,
-set this to the target number of CHM ranks (at least 2). Mesher runs METIS
-once on the global adjacency graph, then writes the face connectivity and
-parameters in partition order and translates neighbour IDs into that order.
-The ``id`` parameter retains the original Mesher face index. The METIS graph
-and permutation require memory on the parent process. The HDF5 output feeds
-directly into CHM's existing ghost-region partitioner.
+set this to the target number of CHM ranks (at least 2). With ``write_hdf5=True``,
+Mesher partitions the validated global face adjacency graph with METIS before
+parameterization. Within each CHM rank it orders triangle centroids along a
+Hilbert curve to group nearby raster reads. This preserves METIS ownership.
+Parameter workers and HDF5 writers use the same row order.
+
+Mesher saves the forward and inverse maps in ``face-order-<ranks>/`` inside
+the DEM working directory. A run with ``reuse_mesh=True`` or a resumed run
+can reuse them after verifying the mesh fingerprint and map checksums.
+Changes to XY coordinates, indexed connectivity, neighbours or the ordering
+algorithm trigger a rebuild. Each CHM rank count has a separate cache.
+Changing heights, parameter rasters, ``MPI_nworkers`` or ``hdf5_nworkers``
+alone leaves the ordering valid. A fresh meshing run clears the working
+directory. The source mesh remains in its original order.
+
+In HDF5, ``/mesh/cell_global_id`` and neighbour IDs use CHM row numbers.
+``/parameters/id`` identifies the original Mesher face. JSON, VTU and
+shapefile outputs retain the original face order. Classifiers should be
+independent of the order in which faces are visited.
+
+.. important::
+
+   The Hilbert traversal can change CHM row numbers relative to older
+   partitioned HDF5 files. Regenerate the CHM ghost partitions from the new
+   pair and avoid mixing in checkpoints indexed by the old row numbers.
 
 .. confval:: hdf5_nworkers
 
@@ -702,6 +721,14 @@ By default Mesher will use MPI to launch the Mesher backend tasks.
     ``reuse_mesh=True``. Smaller batches can reduce per-worker memory during
     raster aggregation at the cost of more batch setup.
 
+    For partitioned HDF5 output, batches also end at CHM rank boundaries
+    because consecutive ranks may own distant parts of the domain. On
+    unrotated projected grids, exactextract can reuse one raster window
+    for a batch wholly inside the raster if it covers at least half the
+    window and the window contains at most 262,144 cells. This limits cached
+    samples and masks to 2.25 MiB per worker for the current raster. Sparse
+    or larger batches keep reading individual feature windows.
+
 If Mesher is used on a cluster to process a large domain, the use of a job scheduler, such as SLURM, may be optimal.
 
 .. confval:: MPI_exec_str
@@ -1062,6 +1089,13 @@ and temporary topology indexes. Memory-mapped pages are reclaimable file cache;
 RSS can include those pages. Native patch meshing, raster caches and boundary
 geometry still have their own memory requirements. Temporary preparation files
 are removed when export completes or raises an exception.
+
+Partitioned HDF5 output needs 8 bytes per face on disk for each cached rank
+count and 24 bytes per face for temporary reordered connectivity and neighbours.
+On a cache miss, the parent holds the global METIS graph and partition arrays
+in memory. Hilbert sorting then needs scratch space proportional to the largest
+partition plus a preparation batch. Cache hits skip both operations and still
+translate connectivity in bounded batches.
 
 Seam-region merging
 -------------------

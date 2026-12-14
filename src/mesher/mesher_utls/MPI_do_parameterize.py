@@ -6,7 +6,7 @@ except ModuleNotFoundError:
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
     from mesher.mesher_utls.bootstrap_utils import ensure_mesher_on_path
 ensure_mesher_on_path()
-from mesher.mesh_store import rank_face_range
+from mesher.mesh_store import BATCH_SIZE, batches, rank_face_range
 import cloudpickle
 from mpi4py import MPI
 import numpy as np
@@ -71,9 +71,40 @@ def _read_valid_samples(raster, src_offset):
 class _ValidRasterSource(GDALRasterSource):
     """Give exactextract finite, scaled samples with raw NoData already masked."""
 
+    _window = None
+
+    def cache_dense_window(self, xmin, ymin, xmax, ymax, area):
+        """Read one compact batch once, keeping exactextract's normal feature order."""
+        # The parameter grid can differ from the DEM. A clipped batch's total
+        # area would overestimate its coverage of the in-raster rectangle.
+        left, bottom, right, top = self.extent()
+        gt = self.ds.GetGeoTransform()
+        if not (gt[1] > 0 and gt[5] < 0 and gt[2] == gt[4] == 0 and left <= xmin < xmax <= right
+                and bottom <= ymin < ymax <= top):
+            return
+        dx, dy = self.res()
+        x = int(np.floor((xmin - left) / dx))
+        y = int(np.floor((top - ymax) / dy))
+        width = min(self.band.XSize, int(np.ceil((xmax - left) / dx))) - x
+        height = min(self.band.YSize, int(np.ceil((top - ymin) / dy))) - y
+
+        # Limit each worker to 2.25 MiB of cached doubles and mask bytes.
+        # Disjoint or narrow batches could otherwise fetch many unused
+        # pixels. Require triangles to cover at least half of the window.
+        cells = width * height
+        if 0 < cells <= 512 * 512 and area >= 0.5 * cells * dx * dy:
+            self._window = x, y, self.read_window(x, y, width, height)
+
     # Give exactextract the same validity mask and scaled samples as the GDAL sampler, including
     # for integer class rasters.
     def read_window(self, x0, y0, nx, ny):
+        if self._window is not None:
+            x, y, samples = self._window
+            col, row = x0 - x, y0 - y
+            if 0 <= col <= samples.shape[1] - nx and 0 <= row <= samples.shape[0] - ny:
+                return samples[row:row+ny, col:col+nx]
+        # Probes and pixel-edge roundoff can request cells beyond the cached
+        # envelope. Always honour the original request without clipping it.
         return np.ma.masked_invalid(_read_valid_samples(self.band, (x0, y0, nx, ny)), copy=False)
 
     # The returned mask already accounts for NoData before scaling. Applying the raw sentinel a
@@ -321,6 +352,27 @@ def _write_worker_results(prep, ret_tri, start, stop):
         cloudpickle.dump(output, stream)
 
 
+def _parameter_batches(start, stop, size, partition_ends):
+    """Yield worker-local slices bounded by both memory and spatial ownership.
+
+    METIS rank numbers need not be spatially adjacent. Split at a CHM boundary
+    even when the Mesher worker owns rows on both sides of it. Multiple workers
+    can likewise share a large CHM partition without changing its face IDs.
+    """
+    if partition_ends is None:
+        yield from batches(stop - start, size)
+        return
+    first = np.searchsorted(partition_ends, start, side='right')
+    cursor = start
+    for end in partition_ends[first:]:
+        limit = min(stop, int(end))
+        for lo, hi in batches(limit - cursor, size):
+            yield cursor - start + lo, cursor - start + hi
+        cursor = limit
+        if cursor == stop:
+            break
+
+
 # Map the rank's geometry and evaluate bounded face batches into its own slice of each output
 # column. A completion marker lets the parent distinguish finished rows from an interrupted
 # write.
@@ -340,9 +392,9 @@ def main(pickle_file: str, disconnect: bool, configfile: str):
         rows = _parameterize_batch(prep, mesh, configfile, log_options)
         _write_worker_results(prep, rows, start, stop)
     else:
-        from mesher.mesh_store import batches, BATCH_SIZE
         columns = {key: np.load(path, mmap_mode='r+') for key, path in prep['result_paths'].items()}
-        for lo, hi in batches(stop-start, prep.get('batch_size', BATCH_SIZE)):
+        for lo, hi in _parameter_batches(start, stop, prep.get('batch_size', BATCH_SIZE),
+                                         prep.get('partition_ends')):
             local = {'mesh': dict(mesh['mesh'], elem=mesh['mesh']['elem'][lo:hi], nelem=hi-lo)}
             rows = _parameterize_batch(prep, local, configfile, log_options)
             for key, array in columns.items():
@@ -438,6 +490,15 @@ def _parameterize_batch(prep, mesh, configfile, log_options):
             for path, stat in inputs:
                 requested.setdefault(path, {})[stat] = None
 
+        # Hilbert ordering often groups nearby triangles. Compute their actual
+        # footprint once for all rasters, using XY areas only on projected grids.
+        footprint = None
+        if requested and prep.get('spatial_batches') and projected_areas is not None and len(projected_areas) > 1:
+            batch = mesh['mesh']
+            xy = np.asarray(batch['vertex'])[batch['elem'], :2].reshape(-1, 2)
+            footprint = (*xy.min(axis=0), *xy.max(axis=0), projected_areas.sum())
+            del xy
+
         cached = {}
         for key, inputs in planned.items():
             data = exact_params[key]
@@ -449,6 +510,8 @@ def _parameterize_batch(prep, mesh, configfile, log_options):
                 if (fpath, stat) not in cached:
                     debug_log(log_options, f'{fpath}: {", ".join(requested[fpath])}')
                     source = _ValidRasterSource(fpath)
+                    if footprint is not None:
+                        source.cache_dense_window(*footprint)
                     result = exact_extract(source, features, list(requested[fpath]))
                     for name in requested[fpath]:
                         # majority/min/max may return None for empty intersections.

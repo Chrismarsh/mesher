@@ -42,7 +42,7 @@ from mpi4py import MPI
 
 from . import mesher_utls
 from .mesher_utls import mpi_resume
-from .mesh_store import (BATCH_SIZE, batches, disk_array, copy_array, open_mesh_arrays,
+from .mesh_store import (BATCH_SIZE, OriginalFaceColumn, batches, disk_array, copy_array, open_mesh_arrays,
                          check_boundary_geometry, dump_json, rank_face_range, write_vtu)
 from .mesh_topology import (MeshTopologyError, integer_rows, build_neighbours,
                             boundary_subdivisions)
@@ -413,6 +413,16 @@ def _run(configfile, resume, resources):
             mesh = load_mesh_from_mesher_files(base_dir, base_name, src_ds, dem, srs,
                                                is_geographic, verbose, directory=preparation_dir, show_progress=True)
 
+        # Height repair depends on the original traversal. Once it is complete
+        # the same physical face order can serve raster work and CHM writers.
+        # Keep the original mesh for optional legacy outputs and future reuse.
+        layout = None
+        working_mesh = mesh['mesh']
+        if write_hdf5 and hdf5_partitions > 1:
+            from .face_order import get_face_order, ordered_mesh
+            layout = get_face_order(working_mesh, hdf5_partitions, base_dir, show_progress=True)
+            working_mesh = ordered_mesh(working_mesh, layout, preparation_dir, show_progress=True)
+
         print(f'Mesh preparation took {time.perf_counter() - mesh_preparation_started:.2f} s', flush=True)
         ics = {key: [] for key in initial_conditions}
 
@@ -437,9 +447,15 @@ def _run(configfile, resume, resources):
             'use_exactextract': use_exactextract,
             'batch_size': parameter_batch_size,
         }
-        params = run_parameterization(mesh, parameter_args, base_dir,
+        if layout is not None:
+            parameter_args.update(spatial_batches=True, partition_ends=np.cumsum(layout.sizes, dtype=np.int64))
+        params = run_parameterization({'mesh': working_mesh}, parameter_args, base_dir,
                                       MPI_exec_str, MPI_nworkers, configfile,
                                       output_dir=preparation_dir)
+        # Workers report contiguous row IDs to prove that every output slice
+        # was filled. The public id column tracks the original Mesher face.
+        if layout is not None:
+            params['id'] = layout.order
 
         for key, data in parameter_files.items():
             parameter_files[key]['file'] = None
@@ -454,6 +470,14 @@ def _run(configfile, resume, resources):
         export_started = time.perf_counter()
         output_name = base_name + '_mpi' if mpi_mesh else base_name
 
+        if write_hdf5:
+            sizes = layout.sizes if layout is not None else [len(working_mesh['elem'])]
+            export_hdf5(Path(user_output_dir) / output_name, working_mesh, params, srs.ExportToProj4(),
+                        sizes, writers, hdf5_launcher)
+
+        if layout is not None and (write_text or output_write_vtu or output_write_shp):
+            params = {key: OriginalFaceColumn(values, layout.inverse) for key, values in params.items()}
+
         if output_write_vtu:
             print('Writing vtu file...')
             write_vtu(base_dir + output_name + '.vtu', mesh, params, ics)
@@ -461,11 +485,6 @@ def _run(configfile, resume, resources):
         if output_write_shp:
             print('Writing shp file...')
             write_shp(base_dir + output_name + '_USM.shp', mesh, params, ics)
-
-
-        if write_hdf5:
-            export_hdf5(Path(user_output_dir) / output_name, mesh['mesh'], params, srs.ExportToProj4(),
-                        hdf5_partitions, writers, hdf5_launcher)
 
         if write_text:
             print('Saving mesh to file ' + output_name + '.mesh')

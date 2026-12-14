@@ -107,3 +107,18 @@ class MeshStoreTests(unittest.TestCase):
         np.testing.assert_array_equal(np.load(paths['area']), np.full(8, .5))
         self.assertEqual(cloudpickle.loads((self.root/'result_0.pickle').read_bytes()),
                          dict(rank=0,start=0,stop=8,complete=True))
+
+    def test_worker_slices_respect_unequal_partition_boundaries(self):
+        ends = np.array([3, 10, 11, 15])
+        # Worker ownership is independent of CHM ownership. No batch can
+        # cross the end of a partition, even when a worker owns several.
+        for workers in (1, 2, 4, 20):
+            rows = []
+            for rank in range(workers):
+                start, stop = store.rank_face_range(15, rank, workers)
+                for lo, hi in worker._parameter_batches(start, stop, 4, ends):
+                    self.assertTrue(0 <= lo < hi <= stop-start)
+                    self.assertLessEqual(hi-lo, 4)
+                    self.assertFalse(np.any((start+lo < ends) & (ends < start+hi)))
+                    rows.extend(range(start+lo, start+hi))
+            self.assertEqual(rows, list(range(15)))
