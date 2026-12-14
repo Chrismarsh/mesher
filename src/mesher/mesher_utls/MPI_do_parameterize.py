@@ -6,7 +6,7 @@ except ModuleNotFoundError:
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
     from mesher.mesher_utls.bootstrap_utils import ensure_mesher_on_path
 ensure_mesher_on_path()
-from mesher.mesh_store import rank_face_range
+from mesher.mesh_store import BATCH_SIZE, batches, rank_face_range
 import cloudpickle
 from mpi4py import MPI
 import numpy as np
@@ -321,6 +321,27 @@ def _write_worker_results(prep, ret_tri, start, stop):
         cloudpickle.dump(output, stream)
 
 
+def _parameter_batches(start, stop, size, partition_ends):
+    """Yield worker-local slices bounded by both memory and spatial ownership.
+
+    METIS rank numbers need not be spatially adjacent. Split at a CHM boundary
+    even when the Mesher worker owns rows on both sides of it. Multiple workers
+    can likewise share a large CHM partition without changing its face IDs.
+    """
+    if partition_ends is None:
+        yield from batches(stop - start, size)
+        return
+    first = np.searchsorted(partition_ends, start, side='right')
+    cursor = start
+    for end in partition_ends[first:]:
+        limit = min(stop, int(end))
+        for lo, hi in batches(limit - cursor, size):
+            yield cursor - start + lo, cursor - start + hi
+        cursor = limit
+        if cursor == stop:
+            break
+
+
 # Map the rank's geometry and evaluate bounded face batches into its own slice of each output
 # column. A completion marker lets the parent distinguish finished rows from an interrupted
 # write.
@@ -340,9 +361,9 @@ def main(pickle_file: str, disconnect: bool, configfile: str):
         rows = _parameterize_batch(prep, mesh, configfile, log_options)
         _write_worker_results(prep, rows, start, stop)
     else:
-        from mesher.mesh_store import batches, BATCH_SIZE
         columns = {key: np.load(path, mmap_mode='r+') for key, path in prep['result_paths'].items()}
-        for lo, hi in batches(stop-start, prep.get('batch_size', BATCH_SIZE)):
+        for lo, hi in _parameter_batches(start, stop, prep.get('batch_size', BATCH_SIZE),
+                                         prep.get('partition_ends')):
             local = {'mesh': dict(mesh['mesh'], elem=mesh['mesh']['elem'][lo:hi], nelem=hi-lo)}
             rows = _parameterize_batch(prep, local, configfile, log_options)
             for key, array in columns.items():

@@ -10,6 +10,7 @@ from unittest.mock import patch
 import numpy as np
 
 from mesher.chm_hdf5 import export_hdf5
+from mesher.face_order import FaceOrder, ordered_mesh
 from mesher.mesh_store import batches, copy_array
 from mesher.mesh_topology import build_neighbours
 
@@ -62,24 +63,37 @@ class ChmHdf5Tests(unittest.TestCase):
                 self.assertEqual(dataset.dtype, np.float64)
                 np.testing.assert_equal(dataset[:], values[order])
 
-    # Force short writes across permutation boundaries so an incorrect inverse neighbour map
-    # cannot hide within a single batch.
+    def write_ordered(self, order, workers=1, launcher=None):
+        # Stand in for parameter workers returning recognizable data in the
+        # prepared order. The writer must never apply the permutation again.
+        plan = FaceOrder([3, 5], order, np.argsort(order))
+        with patch('mesher.face_order.batches', side_effect=lambda count: batches(count, 2)):
+            mesh = ordered_mesh(self.mesh, plan, self.directory)
+        params = {k: copy_array(self.directory / ('chm-' + k + '.npy'), v[order])
+                  for k, v in self.params.items()}
+        export_hdf5(self.prefix, mesh, params, self.proj4, plan.sizes, workers, launcher)
+
     def test_serial_identity_and_nontrivial_order(self):
-        export_hdf5(self.prefix, self.mesh, self.params, self.proj4, 1, 1, None)
+        export_hdf5(self.prefix, self.mesh, self.params, self.proj4, [8], 1, None)
         self.check_files([8], np.arange(8))
         order = np.array([7, 4, 1, 5, 2, 0, 3, 6])
-        with patch('mesher.tools.meshpermutation.metis_face_order', return_value=(np.array([3, 5]), order)), \
-                patch('mesher.chm_hdf5.batches', side_effect=lambda count: batches(count, 2)):
-            export_hdf5(self.prefix, self.mesh, self.params, self.proj4, 2, 1, None)
+        with patch('mesher.chm_hdf5.batches', side_effect=lambda count: batches(count, 2)):
+            self.write_ordered(order)
         self.check_files([3, 5], order)
+
+    def test_reject_invalid_partition_sizes_before_writing(self):
+        for sizes in (2, [], [3, 4], [0, 8], [9, -1]):
+            with self.subTest(sizes=sizes), self.assertRaisesRegex(ValueError, 'partition sizes'):
+                export_hdf5(self.prefix, self.mesh, self.params, self.proj4, sizes, 1, None)
+        self.assertFalse((self.directory / 'terrain_mesh.h5').exists())
 
     # Simulate running out of disk space during a write and check that a reader still sees the
     # previous complete pair.
     def test_failed_export_preserves_prior_outputs(self):
-        export_hdf5(self.prefix, self.mesh, self.params, self.proj4, 1, 1, None)
+        export_hdf5(self.prefix, self.mesh, self.params, self.proj4, [8], 1, None)
         with patch('mesher.chm_hdf5._write_slices', side_effect=OSError('disk full')):
             with self.assertRaisesRegex(OSError, 'disk full'):
-                export_hdf5(self.prefix, self.mesh, self.params, self.proj4, 1, 1, None)
+                export_hdf5(self.prefix, self.mesh, self.params, self.proj4, [8], 1, None)
         self.check_files([8], np.arange(8))
 
     # Read back a file produced by real MPI writers to catch collective schema or slice-order
@@ -87,11 +101,9 @@ class ChmHdf5Tests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('mpirun') and os.environ.get('MESHER_TEST_MPI_HDF5'),
                          'enable with MESHER_TEST_MPI_HDF5=1 on a parallel h5py installation')
     def test_parallel_metis_export(self):
-        sizes = np.array([3, 5])
         order = np.array([7, 4, 1, 5, 2, 0, 3, 6])
-        with patch('mesher.tools.meshpermutation.metis_face_order', return_value=(sizes, order)):
-            export_hdf5(self.prefix, self.mesh, self.params, self.proj4, 2, 3, f'mpirun -n 3 {sys.executable}')
-        self.check_files(sizes, order)
+        self.write_ordered(order, 3, f'mpirun -n 3 {sys.executable}')
+        self.check_files([3, 5], order)
 
     # Reuse a completed mesh to exercise the CLI's HDF5 and optional text outputs independently
     # of terrain refinement.

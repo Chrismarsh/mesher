@@ -13,7 +13,7 @@ import numpy as np
 
 if __package__ in (None, ''):  # launched by the configured MPI Python command
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mesher.mesh_store import batches, copy_array, disk_array, rank_face_range
+from mesher.mesh_store import batches, rank_face_range
 
 
 # Load h5py only when HDF5 output is requested. The text exporters can run without it.
@@ -56,9 +56,9 @@ def _write_slices(plan, arrays, params, h5py, comm=None):
         neighbours = group.create_dataset('neighbor', (nfaces,), dtype=elements.dtype)
         global_ids = group.create_dataset('cell_global_id', (nfaces,), dtype='>i4')
         sizes = group.create_dataset('local_sizes', (len(plan['sizes']),), dtype='>i4')
-        permuted = len(sizes) > 1
-        for name, value in [('proj4', plan['proj4']), ('version', '2.0.0' if permuted else '1.0.0'),
-                            ('partition_method', 'metis' if permuted else '')]:
+        partitioned = len(sizes) > 1
+        for name, value in [('proj4', plan['proj4']), ('version', '2.0.0' if partitioned else '1.0.0'),
+                            ('partition_method', 'metis' if partitioned else '')]:
             mesh.attrs.create('/mesh/' + name, [value.encode('utf-8')], dtype='S256')
         mesh.attrs.create('/mesh/is_partition', [0], dtype='u1')
         mesh.attrs.create('/mesh/is_geographic', [plan['geographic']], dtype='u1')
@@ -75,29 +75,23 @@ def _write_slices(plan, arrays, params, h5py, comm=None):
         lo, hi = rank_face_range(nfaces, rank, workers)
         for start, end in batches(hi-lo):
             rows = slice(lo+start, lo+end)
-            # CHM indexes parameter rows and neighbours by output face ID.
-            # order finds the source face for each row. inverse translates
-            # its neighbour IDs back to output rows, preserving boundary -1.
-            source = arrays['order'][rows] if permuted else rows
-            elements[rows] = arrays['elem'][source].astype('i4')
-            adjacent = arrays['neigh'][source]
-            if permuted:
-                valid = adjacent >= 0
-                adjacent[valid] = arrays['inverse'][adjacent[valid]]
-            neighbours[rows] = adjacent.astype('i4')
+            # Connectivity and parameters already use the same CHM face order.
+            # These reads stay sequential even if writer and partition counts differ.
+            elements[rows] = arrays['elem'][rows].astype('i4', copy=False)
+            neighbours[rows] = arrays['neigh'][rows].astype('i4', copy=False)
             global_ids[rows] = np.arange(rows.start, rows.stop, dtype='i4')
             for key, dataset in datasets.items():
-                dataset[rows] = params[key][source]
+                dataset[rows] = params[key][rows]
 
 
-# CHM uses the mesh row number to look up parameters. Prepare one face order for both files and
-# stage the pair before exposing the new mesh to readers.
-def export_hdf5(prefix, mesh, params, proj4, partitions, workers, launcher):
+def export_hdf5(prefix, mesh, params, proj4, sizes, workers, launcher):
+    """Write prepared CHM rows. Only the target rank sizes determine partition boundaries."""
     nfaces, nverts = len(mesh['elem']), len(mesh['vertex'])
     if max(nfaces, nverts) > np.iinfo(np.int32).max:
         raise ValueError('CHM HDF5 requires face and vertex counts within signed 32-bit range')
-    if not 1 <= partitions <= nfaces:
-        raise ValueError(f'hdf5_partition_ranks must be between 1 and the number of faces ({nfaces})')
+    if (not isinstance(sizes, (list, tuple)) or not sizes
+            or any(type(n) is not int or n <= 0 for n in sizes) or sum(sizes) != nfaces):
+        raise ValueError('CHM partition sizes must cover every face exactly once')
     if not proj4 or len(proj4.encode('utf-8')) >= 256:
         raise ValueError('CHM HDF5 requires a nonempty PROJ string under 256 bytes')
     for key, values in params.items():
@@ -112,20 +106,6 @@ def export_hdf5(prefix, mesh, params, proj4, partitions, workers, launcher):
         # Give writers paths to the prepared arrays so each rank can map its
         # input on shared storage without receiving a copy of the full mesh.
         geometry = {key: os.fspath(mesh[key].filename) for key in ('vertex', 'elem', 'neigh')}
-        sizes = [nfaces]
-        if partitions > 1:
-            from mesher.tools.meshpermutation import metis_face_order
-            print(f'Ordering {nfaces} faces for {partitions} CHM ranks', flush=True)
-            counts, order = metis_face_order(mesh['neigh'], partitions)
-            sizes = counts.tolist()
-            geometry.update(order=str(directory / 'order.npy'), inverse=str(directory / 'inverse.npy'))
-            copy_array(geometry['order'], order, np.int32)
-            inverse = disk_array(geometry['inverse'], (nfaces,), np.int32)
-            for lo, hi in batches(nfaces):
-                inverse[order[lo:hi]] = np.arange(lo, hi, dtype=np.int32)
-            inverse.flush()
-            del inverse, order
-
         plan = dict(geometry=geometry, parameters={k: os.fspath(v.filename) for k, v in params.items()},
                     sizes=sizes, proj4=proj4, geographic=bool(mesh['is_geographic']),
                     directory=work)
