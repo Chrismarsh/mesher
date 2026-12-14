@@ -140,6 +140,25 @@ def check_boundary_geometry(vertices, triangles, neighbours, directory, toleranc
                         raise MeshTopologyError(f'Hanging boundary nodes at face {face}')
 
 
+class OriginalFaceColumn:
+    """Expose partition-ordered values to exporters using original Mesher IDs.
+
+    Shapefiles ask for one scalar at a time. VTU and JSON ask for slices.
+    Gather only that request, so writing both formats doesn't require a
+    second copy of every parameter or a rewrite of the shared worker files.
+    """
+
+    def __init__(self, values, inverse):
+        self.values = values
+        self.inverse = inverse
+
+    def __len__(self):
+        return len(self.inverse)
+
+    def __getitem__(self, rows):
+        return self.values[self.inverse[rows]]
+
+
 def dump_json(value, stream):
     """Write the existing CHM JSON schema without whole-array list conversion."""
     if isinstance(value, dict):
@@ -150,7 +169,7 @@ def dump_json(value, stream):
             stream.write(json.dumps(key) + ':')
             dump_json(item, stream)
         stream.write('}')
-    elif isinstance(value, np.ndarray):
+    elif isinstance(value, (np.ndarray, OriginalFaceColumn)):
         stream.write('[')
         first = True
         for lo, hi in batches(len(value)):
