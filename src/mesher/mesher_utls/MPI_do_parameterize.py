@@ -71,9 +71,40 @@ def _read_valid_samples(raster, src_offset):
 class _ValidRasterSource(GDALRasterSource):
     """Give exactextract finite, scaled samples with raw NoData already masked."""
 
+    _window = None
+
+    def cache_dense_window(self, xmin, ymin, xmax, ymax, area):
+        """Read one compact batch once, keeping exactextract's normal feature order."""
+        # The parameter grid can differ from the DEM. A clipped batch's total
+        # area would overestimate its coverage of the in-raster rectangle.
+        left, bottom, right, top = self.extent()
+        gt = self.ds.GetGeoTransform()
+        if not (gt[1] > 0 and gt[5] < 0 and gt[2] == gt[4] == 0 and left <= xmin < xmax <= right
+                and bottom <= ymin < ymax <= top):
+            return
+        dx, dy = self.res()
+        x = int(np.floor((xmin - left) / dx))
+        y = int(np.floor((top - ymax) / dy))
+        width = min(self.band.XSize, int(np.ceil((xmax - left) / dx))) - x
+        height = min(self.band.YSize, int(np.ceil((top - ymin) / dy))) - y
+
+        # Limit each worker to 2.25 MiB of cached doubles and mask bytes.
+        # Disjoint or narrow batches could otherwise fetch many unused
+        # pixels. Require triangles to cover at least half of the window.
+        cells = width * height
+        if 0 < cells <= 512 * 512 and area >= 0.5 * cells * dx * dy:
+            self._window = x, y, self.read_window(x, y, width, height)
+
     # Give exactextract the same validity mask and scaled samples as the GDAL sampler, including
     # for integer class rasters.
     def read_window(self, x0, y0, nx, ny):
+        if self._window is not None:
+            x, y, samples = self._window
+            col, row = x0 - x, y0 - y
+            if 0 <= col <= samples.shape[1] - nx and 0 <= row <= samples.shape[0] - ny:
+                return samples[row:row+ny, col:col+nx]
+        # Probes and pixel-edge roundoff can request cells beyond the cached
+        # envelope. Always honour the original request without clipping it.
         return np.ma.masked_invalid(_read_valid_samples(self.band, (x0, y0, nx, ny)), copy=False)
 
     # The returned mask already accounts for NoData before scaling. Applying the raw sentinel a
@@ -459,6 +490,15 @@ def _parameterize_batch(prep, mesh, configfile, log_options):
             for path, stat in inputs:
                 requested.setdefault(path, {})[stat] = None
 
+        # Hilbert ordering often groups nearby triangles. Compute their actual
+        # footprint once for all rasters, using XY areas only on projected grids.
+        footprint = None
+        if requested and prep.get('spatial_batches') and projected_areas is not None and len(projected_areas) > 1:
+            batch = mesh['mesh']
+            xy = np.asarray(batch['vertex'])[batch['elem'], :2].reshape(-1, 2)
+            footprint = (*xy.min(axis=0), *xy.max(axis=0), projected_areas.sum())
+            del xy
+
         cached = {}
         for key, inputs in planned.items():
             data = exact_params[key]
@@ -470,6 +510,8 @@ def _parameterize_batch(prep, mesh, configfile, log_options):
                 if (fpath, stat) not in cached:
                     debug_log(log_options, f'{fpath}: {", ".join(requested[fpath])}')
                     source = _ValidRasterSource(fpath)
+                    if footprint is not None:
+                        source.cache_dense_window(*footprint)
                     result = exact_extract(source, features, list(requested[fpath]))
                     for name in requested[fpath]:
                         # majority/min/max may return None for empty intersections.
