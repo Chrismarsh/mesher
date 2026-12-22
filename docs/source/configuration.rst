@@ -227,7 +227,18 @@ Sets a user-defined output directory instead of the automatically generated fold
    :type: boolean
    :default: False
 
- If a mesh was already generated, and only applying a new parametrization is required, enabling this skips the mesh generation step.
+Set ``reuse_mesh = True`` to recalculate elevations and parameters on a completed
+mesh. Mesher keeps the saved XY coordinates and faces and skips polygonization,
+constraint conversion and triangulation. Generate a fresh mesh to change the
+domain, projection, constraints or refinement.
+
+Mesher can also skip DEM projection and smoothing on these runs. It checks
+``<base_name>_projected.json`` against the source DEM, cutline, GDAL version,
+target projection, extent, hole filling and smoothing settings. It checks paths,
+sizes and timestamps for the local files reported by GDAL, including nested
+VRT sources, the projected TIFF and the initial grid used for smoothing.
+Missing or unverifiable metadata triggers a fresh projection. Parameter raster
+reuse is controlled separately by ``reuse_projected_parameters``.
 
 .. confval:: reuse_projected_parameters
 
@@ -898,6 +909,12 @@ If Mesher is used on a cluster to process a large domain, the use of a job sched
     grows, update only the edges adjacent to transferred faces. This trades
     disk space for fewer full-mesh reads and edge sorts. Existing runs can
     resume directly. A missing or stale cache is rebuilt from the parent NPZ.
+
+    Final mesh preparation also uses this table. It checks the archive identity,
+    face geometry, reciprocal edge slots and open boundary edges before reuse.
+    A failed cache check triggers the usual edge sort. Set this option to
+    ``False`` to rebuild neighbours every time. Boundary geometry checks run
+    in either case.
 
 .. confval:: mpi_remesh_parallel_repairs
 

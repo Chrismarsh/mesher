@@ -167,14 +167,8 @@ def _check_geometry(triangles, nvertex, vertices, chunk_size, step):
         step.completed = start + len(block)
 
 
-def build_neighbours(elements, nvertex, vertices=None, chunk_size=DEFAULT_CHUNK_SIZE,
-                     output_path=None, temporary_directory=None, *, show_progress=False):
-    """Return an int64 (N, 3) table, rejecting invalid triangle topology.
-
-    chunk_size bounds the number of triangles sorted in memory at once.
-    An output_path keeps the neighbour table on disk. Edge sorting and geometry
-    checks use bounded batches; temporary_directory selects the scratch volume.
-    """
+def validate_geometry(elements, nvertex, vertices, chunk_size, *, show_progress=False):
+    """Run the same preconditions on both cached and rebuilt connectivity."""
     triangles = integer_rows(elements, 'elem')
     if not len(triangles):
         raise MeshTopologyError('Mesh has no triangles')
@@ -183,6 +177,19 @@ def build_neighbours(elements, nvertex, vertices=None, chunk_size=DEFAULT_CHUNK_
     chunk_size = int(chunk_size)  # Three edge records per face can overflow a narrow NumPy scalar.
     with StepProgress('Validating mesh geometry', len(triangles), 'faces', enabled=show_progress) as step:
         _check_geometry(triangles, nvertex, vertices, chunk_size, step)
+    return triangles
+
+
+def build_neighbours(elements, nvertex, vertices=None, chunk_size=DEFAULT_CHUNK_SIZE,
+                     output_path=None, temporary_directory=None, *, show_progress=False):
+    """Return an int64 (N, 3) table, rejecting invalid triangle topology.
+
+    chunk_size bounds the number of triangles sorted in memory at once.
+    An output_path keeps the neighbour table on disk. Edge sorting and geometry
+    checks use bounded batches; temporary_directory selects the scratch volume.
+    """
+    triangles = validate_geometry(elements, nvertex, vertices, chunk_size, show_progress=show_progress)
+    chunk_size = int(chunk_size)
 
     neighbours = (np.empty(triangles.shape, dtype=np.int64) if output_path is None else
                   np.lib.format.open_memmap(output_path, mode='w+', dtype=np.int64, shape=triangles.shape))

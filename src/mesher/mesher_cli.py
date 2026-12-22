@@ -41,7 +41,7 @@ from mpi4py import MPI
 
 
 from . import mesher_utls
-from .mesher_utls import mpi_resume
+from .mesher_utls import dem_cache, mpi_resume
 from .mesh_store import (BATCH_SIZE, OriginalFaceColumn, batches, disk_array, copy_array, open_mesh_arrays,
                          check_boundary_geometry, dump_json, rank_face_range, write_vtu)
 from .mesh_topology import (MeshTopologyError, integer_rows, build_neighbours,
@@ -129,8 +129,9 @@ def _run(configfile, resume, resources):
         raise ValueError('Partial resume requires mpi_mesh=True and reuse_mesh=False')
     if resume and not os.path.isdir(base_dir):
         raise ValueError(f'No interrupted MPI run in {base_dir}')
-    if mpi_mesh or write_hdf5:
-        resources.enter_context(mpi_resume.output_lock(base_dir))
+    # The projected DEM and its completion marker are shared by serial and
+    # MPI jobs in this directory. A single writer owns cleanup and publication.
+    resources.enter_context(mpi_resume.output_lock(base_dir))
     checkpoint_path = Path(base_dir) / (base_name + '_mpi_checkpoint.json')
     layout_path = Path(base_dir) / (base_name + '_mpi_layout.json')
     if mpi_mesh and reuse_mesh and checkpoint_path.exists() and not layout_path.exists():
@@ -205,7 +206,22 @@ def _run(configfile, resume, resources):
         output_file_name = '_projected.tif'
 
     dem_started = time.perf_counter()
-    if not resume:
+    projected = Path(base_dir) / (base_name + '_projected.tif')
+    grids = [projected]
+    if do_smoothing:
+        grids.append(Path(base_dir) / (base_name + output_file_name))
+    marker = projected.with_suffix('.json')
+    # Resume already checks its prepared inputs against the full checkpoint.
+    # Mesh reuse can have different DEM inputs, even at the same pathname.
+    prepare_dem = not resume
+    if prepare_dem:
+        key = dem_cache.recipe(dem_filename, clip_to_shp, extent, wkt_out, fill_holes,
+                               do_smoothing, max_smooth_iter, scaling_factor)
+        if reuse_mesh and dem_cache.reusable(marker, key, grids):
+            print('Reusing projected DEM', flush=True)
+            prepare_dem = False
+    if prepare_dem:
+        marker.unlink(missing_ok=True)
         print('Projecting DEM', flush=True)
         project_dem(src_ds, dem_filename, base_dir + base_name + output_file_name, gdal_prefix,
                     extent, clip_to_shp, srs_out, fill_holes)
@@ -231,7 +247,7 @@ def _run(configfile, resume, resources):
 
 
     # DEM smoothing passes
-    if do_smoothing and not resume:
+    if do_smoothing and prepare_dem:
         for itr in range(max_smooth_iter):
             print(f'Smoothing DEM (pass {itr + 1}/{max_smooth_iter})', flush=True)
             in_name = base_dir + base_name + '_projected_%d.tif' % itr
@@ -250,7 +266,9 @@ def _run(configfile, resume, resources):
             scaling_factor *= (itr + 1)
 
     # now, reopen the file
-    src_ds = gdal.Open(base_dir + base_name + '_projected.tif')
+    src_ds = gdal.Open(str(projected))
+    if prepare_dem:
+        dem_cache.publish(marker, key, grids)
 
     # create the spatial reference from the raster dataset
     wkt = src_ds.GetProjection()
@@ -313,11 +331,15 @@ def _run(configfile, resume, resources):
         for data in constraints.values():
             stem = Path(data['file']).stem
             data['filename'] = base_dir + ('clip_' if buffered else '') + 'constraint_' + stem + '.geojson'
-    else:
+    elif not reuse_mesh:
         domain_started = time.perf_counter()
         outputBufferfn, poly_file = prepare_domain_files(base_dir, base_name, plgs_shp, src_ds, dem,
             gdal_prefix, srs_out, wkt_out, simplify, simplify_tol, no_simplify_buffer, bufferDist, constraints)
         print(f'Domain preparation took {time.perf_counter() - domain_started:.2f} s', flush=True)
+    else:
+        # These polygons and constraints feed only the native triangulator.
+        # Parameterization and export use the existing faces directly.
+        print('Reusing mesh geometry, skipping domain polygonization', flush=True)
 
     print(f'Preprocessing took {time.perf_counter() - run_started:.2f} s', flush=True)
     meshing_started = time.perf_counter()
@@ -406,9 +428,11 @@ def _run(configfile, resume, resources):
         if mpi_mesh:
             if final_npz_path is None:
                 raise RuntimeError('mpi_mesh=True but no stitched mesh was produced')
-            with open_mesh_arrays(final_npz_path, preparation_dir, show_progress=True) as (verts, tris):
+            with open(final_npz_path, 'rb') as archive, \
+                    open_mesh_arrays(archive, preparation_dir, show_progress=True) as (verts, tris):
                 mesh = build_mesh_from_arrays(verts, tris, src_ds, dem, srs, is_geographic, verbose,
-                                              directory=preparation_dir, show_progress=True)
+                                              directory=preparation_dir, show_progress=True,
+                                              topology_source=archive if mpi_remesh_options['remesh_cache_topology'] else None)
         else:
             mesh = load_mesh_from_mesher_files(base_dir, base_name, src_ds, dem, srs,
                                                is_geographic, verbose, directory=preparation_dir, show_progress=True)
@@ -1320,6 +1344,56 @@ def extract_point(raster, mx, my):
     return mz
 
 
+def _sample_elevations(raster, band, xy):
+    """Gather one vertex batch in GDAL block order, returning original row order."""
+    gt = raster.GetGeoTransform()
+    width, height = raster.RasterXSize, raster.RasterYSize
+    nodata = band.GetNoDataValue()
+    # Match int() truncation even just west/north of the DEM. Triangle may
+    # place vertices exactly on the east or south edge of the last pixel.
+    x = np.trunc((xy[:, 0] - gt[0]) / gt[1])
+    y = np.trunc((xy[:, 1] - gt[3]) / gt[5])
+    x[x == width] -= 1
+    y[y == height] -= 1
+    inside = (x >= 0) & (x < width) & (y >= 0) & (y < height)
+    ids = np.flatnonzero(inside)
+    px, py = x[ids].astype(np.int64), y[ids].astype(np.int64)
+    result = np.full(len(xy), np.nan)
+
+    # A native TIFF strip can span a continent. Cap each read at 1 MiB
+    # of projected float32 data and trim it to the occupied rectangle.
+    bx, by = band.GetBlockSize()
+    max_cells = 512 * 512
+    bx = min(bx, max_cells)
+    by = min(by, max_cells // bx)
+    blocks = (py // by) * ((width + bx - 1) // bx) + px // bx
+    order = np.argsort(blocks, kind='stable')
+    starts = np.flatnonzero(np.diff(blocks[order])) + 1
+    for group in np.split(order, starts):
+        if not len(group):
+            continue
+        cols, rows = px[group], py[group]
+        left, top = int(cols.min()), int(rows.min())
+        try:
+            values = band.ReadAsArray(left, top, int(cols.max()) - left + 1, int(rows.max()) - top + 1)
+        except RuntimeError:
+            values = None
+        if values is None:
+            inside[ids[group]] = False
+        else:
+            result[ids[group]] = values[rows - top, cols - left]
+
+    # Preserve the scalar 3x3 recovery, including its native precision and
+    # handling of vertices just outside the raster. A bad block also falls
+    # back to individual reads so one failure doesn't discard valid pixels.
+    fallback = ~inside
+    if nodata is not None:
+        fallback |= result == nodata
+    for idx in np.flatnonzero(fallback):
+        result[idx] = extract_point(raster, float(xy[idx, 0]), float(xy[idx, 1]))
+    return result
+
+
 # Reject booleans as well as nonpositive counts. Python otherwise accepts True as one tile,
 # worker or batch row.
 def _positive_integer(value, name):
@@ -1377,7 +1451,7 @@ def mpi_final_npz_name(base_name, rows, cols):
 
 
 def build_mesh_from_arrays(verts_xy, tris, src_ds, dem, srs, is_geographic, verbose, directory=None,
-                           *, show_progress=False):
+                           *, show_progress=False, topology_source=None):
     """Keep one numeric representation; sample and repair elevations in place."""
     if show_progress:
         print(f'Preparing mesh with {len(verts_xy):,} vertices and {len(tris):,} faces', flush=True)
@@ -1393,9 +1467,13 @@ def build_mesh_from_arrays(verts_xy, tris, src_ds, dem, srs, is_geographic, verb
         for lo, hi in batches(len(tris)):
             elements[lo:hi] = tris[lo:hi]
             step.completed = hi
-    neighbours = build_neighbours(elements, len(verts_xy), verts_xy, chunk_size=BATCH_SIZE,
-        output_path=None if directory is None else os.path.join(directory, 'neighbours.npy'),
-        temporary_directory=directory, show_progress=show_progress)
+    if topology_source is not None:
+        from .mesher_utls.merge_topology import prepared_neighbours
+        neighbours = prepared_neighbours(topology_source, verts_xy, elements, directory, show_progress)
+    else:
+        neighbours = build_neighbours(elements, len(verts_xy), verts_xy, chunk_size=BATCH_SIZE,
+            output_path=None if directory is None else os.path.join(directory, 'neighbours.npy'),
+            temporary_directory=directory, show_progress=show_progress)
     # The boundary index is built during the check. Counting its entries up
     # front just for a progress bar would require another scan of every face.
     with StepProgress('Checking mesh boundary', enabled=show_progress):
@@ -1405,12 +1483,16 @@ def build_mesh_from_arrays(verts_xy, tris, src_ds, dem, srs, is_geographic, verb
         vertices = allocate('vertices', (len(verts_xy), 3), float)
         invalid = allocate('invalid-elevations', (len(verts_xy),), bool)
         missing = 0
+        nodata = dem.GetNoDataValue()
         for lo, hi in batches(len(vertices)):
             vertices[lo:hi, :2] = verts_xy[lo:hi, :2]
-            for i in range(lo, hi):
-                z = extract_point(src_ds, float(vertices[i, 0]), float(vertices[i, 1]))
-                invalid[i] = z is None or z == dem.GetNoDataValue() or not np.isfinite(z)
-                vertices[i, 2] = np.nan if invalid[i] else z
+            z = _sample_elevations(src_ds, dem, vertices[lo:hi, :2])
+            bad = ~np.isfinite(z)
+            if nodata is not None:
+                bad |= z == nodata
+            invalid[lo:hi] = bad
+            z[bad] = np.nan
+            vertices[lo:hi, 2] = z
             # Count while this batch is resident. A complete DEM needs no
             # traversal of the face table to propagate missing heights.
             missing += np.count_nonzero(invalid[lo:hi])
@@ -1430,7 +1512,10 @@ def _repair_elevations(vertices, elements, invalid, show_progress):
     """A repaired height can supply the next face, so preserve the original face order."""
     with StepProgress('Repairing missing elevations', len(elements), 'faces', enabled=show_progress) as step:
         for lo, hi in batches(len(elements)):
-            for tri in elements[lo:hi]:
+            # Repair only clears invalid flags. Filtering once per batch
+            # cannot skip any later propagation along the original face order.
+            block = elements[lo:hi]
+            for tri in block[invalid[block].any(axis=1)]:
                 for vid in tri:
                     if invalid[vid]:
                         valid = tri[~invalid[tri]]

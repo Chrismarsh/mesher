@@ -115,6 +115,28 @@ write_vtu = write_shp = False
         offsets = [log.index(message) for message in messages]
         self.assertEqual(offsets, sorted(offsets))
 
+    def test_reparameterization_skips_unchanged_warp_polygon_and_sort(self):
+        self.write_config(ranks=1, tiles=2)
+        self.run_cli()
+        text = self.output.parent / 'dem_mpi.mesh'
+        original = json.loads(text.read_text())
+        self.config.write_text(self.config.read_text() + 'reuse_mesh = True\n')
+        with patch.object(cli, 'prepare_domain_files', side_effect=AssertionError('unused polygon')), \
+                patch('mesher.mesh_topology._edge_records', side_effect=AssertionError('unexpected sort')):
+            with patch.object(cli, 'project_dem', side_effect=AssertionError('unnecessary warp')):
+                log = self.run_cli()
+            self.assertIn('Reusing projected DEM', log)
+            self.assertIn('Reusing validated final MPI neighbours', log)
+            self.assertEqual(json.loads(text.read_text()), original)
+            # A replacement DEM changes heights but leaves the geometry
+            # and the saved neighbour table eligible for reuse.
+            with gdal.Open(str(self.dem), gdal.GA_Update) as new:
+                new.GetRasterBand(1).Fill(123)
+            self.assertIn('Projecting DEM', self.run_cli())
+            mesh = json.loads(text.read_text())['mesh']
+            self.assertEqual(mesh['neigh'], original['mesh']['neigh'])
+            self.assertTrue(all(v[2] == 123 for v in mesh['vertex']))
+
     # Interrupt a merge stage, then replace a leaf. Only unfinished work and descendants of the
     # new leaf should need another solve.
     def test_restarts_mid_stage_and_after_replaced_leaf(self):

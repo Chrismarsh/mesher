@@ -26,6 +26,39 @@ class MergeTopologyTests(unittest.TestCase):
             return merge_topology.input_topology(mesh, self.mesh, self.vertices, self.faces,
                                                  self.work/directory, enabled, retry)
 
+    def prepare(self, label):
+        directory = self.work / label
+        directory.mkdir()
+        with self.mesh.open('rb') as archive:
+            return merge_topology.prepared_neighbours(archive, self.vertices, self.faces, directory)
+
+    def test_final_preparation_reuses_only_the_matching_graph(self):
+        result = self.prepare('legacy')
+        self.assertIsInstance(result, np.memmap)
+        self.assertEqual(result.dtype, np.int64)
+        expected = np.array([[-1, 1, -1], [-1, -1, 0]])
+        np.testing.assert_array_equal(result, expected)
+        with patch.object(merge_topology, 'build_neighbours', side_effect=AssertionError('unexpected sort')):
+            np.testing.assert_array_equal(self.prepare('hit'), expected)
+
+        self.faces = self.faces[:, [1, 2, 0]]
+        np.savez(self.mesh, verts=self.vertices, tris=self.faces)
+        expected = expected[:, [1, 2, 0]]
+        np.testing.assert_array_equal(self.prepare('changed'), expected)
+        merge_topology.topology_path(self.mesh).write_bytes(b'interrupted')
+        np.testing.assert_array_equal(self.prepare('damaged'), expected)
+
+    def test_final_preparation_checks_opposite_slots_and_missing_links(self):
+        # These archives have valid CRCs and geometry signatures. Reciprocal
+        # IDs alone would accept both a wrong slot and a missing interior pair.
+        for i, rows in enumerate(([[1,-1,-1], [-1,-1,0]], [[-1,-1,-1], [-1,-1,-1]],
+                                  [[-1,1,-1], [-1,-1,-1]], [[-1,3,-1], [-1,-1,0]])):
+            with self.subTest(rows=rows):
+                bad = np.array(rows)
+                merge_topology.save(merge_topology.topology_path(self.mesh), merge_topology.geometry_key(self.mesh),
+                                    bad, (np.argwhere(bad < 0), 1.0))
+                np.testing.assert_array_equal(self.prepare(f'bad-{i}'), [[-1,1,-1], [-1,-1,0]])
+
     def test_cached_parent_is_reused_and_replacement_geometry_invalidates_it(self):
         neighbours, summary, hit = self.read('initial')
         self.assertFalse(hit)
