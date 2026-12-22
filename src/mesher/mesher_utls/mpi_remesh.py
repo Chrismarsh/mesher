@@ -18,14 +18,16 @@ import time
 
 import numpy as np
 from osgeo import ogr
+import shapely
 from shapely import (STRtree, box as boxes, covers, distance, from_wkb, get_coordinates,
-                     linestrings, points, polygons, prepare, union_all)
+                     linestrings, points, polygonize, polygons, prepare, union_all)
+from shapely.errors import GEOSException
 from shapely.geometry import LineString, Point, Polygon, box, mapping
 from shapely.geometry.polygon import orient
-from shapely.ops import polygonize
 
 from mesher.mesh_topology import MeshTopologyError, build_neighbours, boundary_subdivisions, boundary_node_conflicts
 from mesher.mesh_store import batches
+from mesher.mesher_utls.disk_frontier import boundary_batches, face_area_sum
 from mesher.mesher_utls.geometric_seam import CircumdiskScreen
 from mesher.mesher_utls.mpi_progress import debug_log, report_phase
 
@@ -269,40 +271,36 @@ def line_parts(geometry):
     return []  # Point intersections do not define a segment.
 
 
-def mesh_coverage(vertices, triangles, neighbours=None):
-    """Polygonize directed boundary edges without unioning all interior faces.
+def boundary_coverage(coordinates):
+    """Recover the footprint from batches of edges with material on the left.
 
-    A polygonized face is retained only if its CCW exterior follows a directed
-    triangle boundary. This excludes holes and handles point-touching components.
-    Input meshes must already be planar (CGAL output or a validated merge).
+    GEOS also polygonizes the inside of holes. Keep a component only if
+    its CCW exterior follows a directed input segment. Checking an edge
+    instead of a single vertex distinguishes point-touching components.
     """
+    edges = []
+    directed = set()
+    for xy in coordinates:
+        edges.extend(linestrings(xy))
+        directed.update(map(tuple, xy.reshape(-1, 4).tolist()))
+    pieces = []
+    for poly in polygonize(edges).geoms:
+        ring = poly.exterior
+        a, b = ring.coords[:2] if ring.is_ccw else ring.coords[-2:][::-1]
+        if a + b in directed:
+            pieces.append(poly)
+    return polygon_domain(union_all(pieces))
+
+
+def mesh_coverage(vertices, triangles, neighbours=None):
+    """Check a planar mesh footprint independently against its triangle areas."""
     if not len(triangles):
         return Polygon()
     if neighbours is None:
         neighbours = build_neighbours(triangles, len(vertices), vertices)
-    faces, slots = np.nonzero(neighbours < 0)
-    edges = []
-    directed = set()
-    for face, slot in zip(faces, slots):
-        tri = triangles[face]
-        p, q, r = vertices[tri, :2]
-        a, b = vertices[tri[(slot + 1) % 3], :2], vertices[tri[(slot + 2) % 3], :2]
-        if (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]) < 0:
-            a, b = b, a
-        pair = (tuple(a), tuple(b))
-        directed.add(pair)
-        edges.append(LineString(pair))
-    pieces = []
-    for poly in polygonize(edges):
-        coords = list(poly.exterior.coords)
-        if not poly.exterior.is_ccw:
-            coords.reverse()
-        if (coords[0], coords[1]) in directed:
-            pieces.append(poly)
-    coverage = polygon_domain(union_all(pieces))
-    pts = vertices[triangles, :2]
-    u, v = pts[:, 1] - pts[:, 0], pts[:, 2] - pts[:, 0]
-    area = .5 * np.abs(u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]).sum()
+    boundary = boundary_batches(vertices, triangles, neighbours)
+    coverage = boundary_coverage(xy for _, _, xy, _ in boundary)
+    area = math.fsum(face_area_sum(vertices, triangles[lo:hi]) for lo, hi in batches(len(triangles)))
     if abs(area - coverage.area) > area_tolerance(coverage):
         raise PatchError('Retained mesh has inconsistent boundary coverage')
     return coverage
@@ -515,17 +513,38 @@ def _validate_stream_edges(vertices, triangles, neighbours, domain, constraints,
             raise PatchError(f'A physical constraint is missing from the replacement mesh: {a} to {b}')
 
 
-def validate_patch(vertices, triangles, domain, physical_constraints=(), constrained_edges=None):
-    """Check degeneracy, positive-area overlaps and exact intended coverage."""
-    neighbours = build_neighbours(triangles, len(vertices), vertices)
-    geometries = polygons(vertices[triangles, :2])
-    coverage = union_all(geometries)
+def _check_patch_coverage(geometries, domain):
+    """Use the cheaper coverage union only after verifying its preconditions."""
     epsilon = area_tolerance(domain)
-    total_area = sum(g.area for g in geometries)
+    # Keep the original Python summation order without calling GEOS once per face.
+    total_area = sum(a for lo, hi in batches(len(geometries))
+                     for a in shapely.area(geometries[lo:hi]).tolist())
+    # Adjacency by vertex ID cannot rule out a triangle inside an unrelated
+    # face. GEOS must verify edge matching and non-overlap before shared
+    # edges may be cancelled. Shapely 2.0 lacks the coverage validator.
+    if (len(geometries) > 1 and hasattr(shapely, 'coverage_is_valid')
+            and shapely.geos_version >= (3, 12, 0)):
+        try:
+            if shapely.coverage_is_valid(geometries):
+                coverage = shapely.coverage_union_all(geometries)
+                if (coverage.is_valid and abs(total_area - coverage.area) <= epsilon
+                        and coverage.symmetric_difference(domain).area <= epsilon):
+                    return
+        except GEOSException:
+            # Use the general overlay to resolve ambiguous geometry and
+            # report the original overlap or domain error on rejection.
+            pass
+    coverage = union_all(geometries)
     if total_area - coverage.area > epsilon:
         raise PatchError('Replacement triangles overlap')
     if coverage.symmetric_difference(domain).area > epsilon:
         raise PatchError('Replacement triangles do not cover exactly the cavity domain')
+
+
+def validate_patch(vertices, triangles, domain, physical_constraints=(), constrained_edges=None):
+    """Check degeneracy, positive-area overlaps and exact intended coverage."""
+    neighbours = build_neighbours(triangles, len(vertices), vertices)
+    _check_patch_coverage(polygons(vertices[triangles, :2]), domain)
     # Constraints must lie on triangle edges, not merely inside the covered area.
     if physical_constraints:
         _validate_stream_edges(vertices, triangles, neighbours, domain, physical_constraints, constrained_edges)
@@ -1034,15 +1053,34 @@ def _repair_candidate(vertices, retained, provenance, patch, fixed, owners, opti
     return combined_v, result_t, sources, keep, neighbours, repairs['stats'], len(accepted), failed
 
 
-def _retained_boundary_edges(vertices, triangles, adjacency):
-    """Yield each exposed edge's owner row in triangles and its two XY endpoints.
+def _retained_boundary_batches(vertices, triangles, adjacency):
+    """Gather exposed edges in face/slot order and the original face winding.
 
-    Neighbour slot i lies opposite vertex i. When triangles is a compact
-    subset, the caller maps the owner back through retained_ids before
-    releasing it in the full working mesh.
+    Unlike polygonization, the patch solver needs the original direction
+    of every interface so it can report subdivisions to the correct owner.
     """
-    for face, slot in zip(*np.nonzero(adjacency < 0)):
-        yield face, vertices[triangles[face, [(slot+1)%3, (slot+2)%3]], :2]
+    for lo, hi in batches(len(triangles)):
+        faces, slots = np.nonzero(adjacency[lo:hi] < 0)
+        if len(faces):
+            faces += lo
+            ends = triangles[faces[:, None], (slots[:, None] + [1, 2]) % 3]
+            yield faces, vertices[ends, :2]
+
+
+def _retained_boundary_edges(vertices, triangles, adjacency):
+    """Pair each edge's XY coordinates with its owner in the compact retained mesh."""
+    for faces, xy in _retained_boundary_batches(vertices, triangles, adjacency):
+        yield from zip(faces, xy)
+
+
+def _retained_interfaces(vertices, triangles, adjacency, physical_boundary):
+    """Exclude physical edges using the same whole-segment test on every retry."""
+    for faces, xy in _retained_boundary_batches(vertices, triangles, adjacency):
+        for face, line, pair in zip(faces, linestrings(xy), xy.tolist()):
+            a, b = map(tuple, pair)
+            key = (a, b) if a < b else (b, a)
+            if not physical_boundary.covers(line, key):
+                yield face, line, key
 
 
 def _conforming_remainder(vertices, triangles, neighbours, keep):
@@ -1162,9 +1200,7 @@ def merge_cavity(vertices_a, triangles_a, bounds_a, vertices_b, triangles_b, bou
         if not len(retained):
             return
         adjacency = _retained_neighbours(neighbours, keep)
-        faces, slots = np.nonzero(adjacency < 0)
-        owners = [f for f, s in zip(faces, slots)
-                  if not physical_boundary.covers(LineString(joined_v[retained[f, [(s+1)%3, (s+2)%3]], :2]))]
+        owners = [f for f, _, _ in _retained_interfaces(joined_v, retained, adjacency, physical_boundary)]
         if owners:
             removed = _grow_cavity(keep, neighbours, retained_ids[np.unique(owners)], len(joined_t))
             interface_recovery = True
@@ -1221,10 +1257,8 @@ def merge_cavity(vertices_a, triangles_a, bounds_a, vertices_b, triangles_b, bou
         # retained edge can also span several collinear segments, so retain
         # the GEOS predicate for every other case.
         segments = {tuple(sorted(edge)) for edge in _boundary_segments(cavity_boundary)} if len(retained) else set()
-        for f, coords in _retained_boundary_edges(joined_v, retained, adjacency):
-            line = LineString(coords)
-            key = tuple(sorted(map(tuple, coords)))
-            if not physical_boundary.covers(line, key) and (key in segments or cavity_boundary.covers(line)):
+        for f, line, key in _retained_interfaces(joined_v, retained, adjacency, physical_boundary):
+            if key in segments or cavity_boundary.covers(line):
                 fixed.append(line)
                 owners.append(f)
         del segments
