@@ -285,6 +285,16 @@ unresolved quality failures is rejected, including at sharp physical constraints
 where those criteria cannot be met. The retry and vertex budgets make failures
 explicit; there is no silent fallback to the shared-edge algorithm.
 
+Mesher reads the boundary edges in batches, keeping the retained face on
+the left when constructing the footprint. This distinguishes holes from
+retained islands even when triangles have mixed winding. The patch solver
+receives the original interface directions and face IDs.
+
+With Shapely 2.1 and GEOS 3.12 or newer, Mesher can use a faster polygon
+union after GEOS verifies that triangles form a non-overlapping coverage
+with matching edges. The result must pass the area and cavity checks above.
+Older installations and failed checks use the general polygon union.
+
 Backend or validation failures retain a ``cavity-*`` directory whose path is
 reported in the exception. It contains ``domain.json``, ``constraints.json``,
 ``invocation.json`` (the command, working directory, tile/merge identity and core bounds),

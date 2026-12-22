@@ -7,27 +7,46 @@ import numpy as np
 from mesher.mesh_store import batches
 
 
-def _boundary_edges(vertices, triangles, neighbours, slots):
-    """Decode face/slot keys; polygonization needs the inactive face on the left."""
-    for key in slots:
-        face, slot = divmod(int(key), 3)
-        tri = triangles[face]
-        p, q, r = vertices[tri, :2]
-        i, j = tri[(slot+1) % 3], tri[(slot+2) % 3]
-        if (q[0]-p[0])*(r[1]-p[1]) - (q[1]-p[1])*(r[0]-p[0]) < 0:
-            i, j = j, i
-        yield face, (i, j), (tuple(vertices[i, :2]), tuple(vertices[j, :2])), neighbours[face, slot] >= 0
+def _directed_edges(vertices, triangles, neighbours, faces, slots):
+    """Orient exposed edges with the retained triangle on the left.
+
+    Slot i faces the edge between vertices i+1 and i+2. Reverse both IDs
+    for clockwise triangles before looking up coordinates. This keeps the
+    disk vertex map aligned with the geometry used for polygonization.
+    """
+    rows = triangles[faces]
+    points = vertices[rows, :2]
+    u, v = points[:, 1]-points[:, 0], points[:, 2]-points[:, 0]
+    reverse = u[:, 0]*v[:, 1] - u[:, 1]*v[:, 0] < 0
+    ends = rows[np.arange(len(rows))[:, None], (slots[:, None] + [1, 2]) % 3]
+    ends[reverse] = ends[reverse, ::-1]
+    return faces, ends, vertices[ends, :2], neighbours[faces, slots] >= 0
+
+
+def boundary_batches(vertices, triangles, neighbours, active=None):
+    """Scan either a local retained mesh or the disk faces outside an active seam."""
+    for lo, hi in batches(len(triangles)):
+        block = neighbours[lo:hi]
+        cuts = block < 0
+        if active is not None:
+            internal = ~cuts
+            cuts[internal] = active[block[internal]]
+            cuts &= ~active[lo:hi, None]
+        faces, slots = np.nonzero(cuts)
+        if len(faces):
+            yield _directed_edges(vertices, triangles, neighbours, lo+faces, slots)
+
+
+def _boundary_edges(blocks):
+    """Convert only the batches needed for individual owner and vertex lookups."""
+    for faces, ends, xy, internal in blocks:
+        pairs = zip(map(tuple, xy[:, 0].tolist()), map(tuple, xy[:, 1].tolist()))
+        yield from zip(faces.tolist(), map(tuple, ends.tolist()), pairs, internal.tolist())
 
 
 def selected_boundary(vertices, triangles, neighbours, active):
     """Scan the complete disk mesh when reconstructing the reference perimeter."""
-    for lo, hi in batches(len(triangles)):
-        block = neighbours[lo:hi]
-        cuts = block < 0
-        internal = ~cuts
-        cuts[internal] = active[block[internal]]
-        faces, slots = np.nonzero((~active[lo:hi, None]) & cuts)
-        yield from _boundary_edges(vertices, triangles, neighbours, 3*(lo+faces) + slots)
+    yield from _boundary_edges(boundary_batches(vertices, triangles, neighbours, active))
 
 
 def face_area_sum(vertices, rows):
@@ -104,7 +123,7 @@ class DiskFrontier:
         if not initial:
             self.faces_added += len(faces)
 
-    def boundary(self, trial_faces=None):
+    def boundary_batches(self, trial_faces=None):
         """Read this cut or preview a proposed subdivision before committing it.
 
         The trial already has its mask set. It must leave the cached keys
@@ -115,7 +134,16 @@ class DiskFrontier:
             slots = {key for key in slots if not self.active[key // 3]}
             for lo, hi in batches(len(trial_faces)):
                 slots.update(self._exposed_slots(trial_faces[lo:hi]).tolist())
-        yield from _boundary_edges(self.vertices, self.triangles, self.neighbours, sorted(slots))
+        # Keep deterministic face/slot order while bounding geometry reads
+        # independently of the length of the seam.
+        keys = sorted(slots)
+        for lo, hi in batches(len(keys)):
+            faces, slots = np.divmod(np.asarray(keys[lo:hi], dtype=np.int64), 3)
+            yield _directed_edges(self.vertices, self.triangles, self.neighbours, faces, slots)
+
+    def boundary(self, trial_faces=None):
+        """Yield exact hashable endpoint pairs for the disk join and repair code."""
+        yield from _boundary_edges(self.boundary_batches(trial_faces))
 
     def checked_area(self, polygon_area, tolerance):
         """Re-sum only when cancellation could hide a small remaining component."""

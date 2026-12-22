@@ -17,13 +17,12 @@ import zipfile
 import numpy as np
 from shapely import STRtree, polygons, union_all
 from shapely.geometry import LineString, Polygon, box
-from shapely.ops import polygonize
 
 from mesher.mesh_store import batches, disk_array, open_mesh_arrays, check_boundary_geometry
 from mesher.mesh_topology import MeshTopologyError, build_neighbours
 from . import merge_topology
 from . import mpi_remesh as remesh
-from .disk_frontier import DiskFrontier, inactive_area, selected_boundary
+from .disk_frontier import DiskFrontier, boundary_batches, inactive_area, selected_boundary
 from .mpi_progress import debug_log, report_phase
 from .mpi_resume import write_marker
 
@@ -47,27 +46,21 @@ def inactive_coverage(vertices, triangles, neighbours, active, frontier=None):
     """
     if frontier is not None and frontier.coverage is not None:
         return frontier.coverage
-    directed, edges, interfaces = set(), [], {}
-    cut_vertices = {}
-    boundary = (frontier.boundary() if frontier is not None
-                else selected_boundary(vertices, triangles, neighbours, active))
-    for face, ids, pair, internal in boundary:
-        directed.add(pair)
-        edges.append(LineString(pair))
-        if internal:
-            interfaces[tuple(sorted(pair))] = face
-            cut_vertices.update(zip(ids, pair))
-    pieces = []
-    # polygonize also returns polygons inside holes. selected_boundary orients
-    # each edge with its disk face on the left, so a CCW exterior that follows
-    # one of those edges encloses retained material.
-    for polygon in polygonize(edges):
-        coords = list(polygon.exterior.coords)
-        if not polygon.exterior.is_ccw:
-            coords.reverse()
-        if (coords[0], coords[1]) in directed:
-            pieces.append(polygon)
-    coverage = remesh.polygon_domain(union_all(pieces))
+    interfaces, cut_vertices = {}, {}
+    boundary = (frontier.boundary_batches() if frontier is not None
+                else boundary_batches(vertices, triangles, neighbours, active))
+
+    def coordinates():
+        # A physical perimeter can be long. Only internal cuts need owner
+        # and vertex lookups, but every segment contributes to the footprint.
+        for faces, ends, xy, internal in boundary:
+            for face, ids, pair in zip(faces[internal].tolist(), ends[internal].tolist(), xy[internal].tolist()):
+                a, b = map(tuple, pair)
+                interfaces[(a, b) if a < b else (b, a)] = face
+                cut_vertices[ids[0]], cut_vertices[ids[1]] = a, b
+            yield xy
+
+    coverage = remesh.boundary_coverage(coordinates())
     tolerance = remesh.area_tolerance(coverage)
     total = (frontier.checked_area(coverage.area, tolerance) if frontier is not None
              else inactive_area(vertices, triangles, active))

@@ -62,7 +62,7 @@ class DiskFrontierTests(unittest.TestCase):
         self.assertEqual(list(frontier.boundary()), cut)
         self.assertEqual(frontier.faces_added, 0)
         original = disk_merge.inactive_coverage(*self.mesh, self.active, frontier)
-        with patch.object(disk_merge, 'polygonize', side_effect=AssertionError('untouched disk repolygonized')):
+        with patch.object(disk_merge.remesh, 'polygonize', side_effect=AssertionError('untouched disk repolygonized')):
             self.assertIs(disk_merge.inactive_coverage(*self.mesh, self.active, frontier), original)
 
     def test_checked_area_resums_small_remainder_and_still_rejects_invalid_geometry(self):
