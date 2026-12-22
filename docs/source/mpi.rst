@@ -127,6 +127,13 @@ results. A shared-boundary NPZ cannot be reused as a remesh result. Subsequent
 ``reuse_mesh=True`` runs may reuse a completed remesh result to regenerate
 parameters; changing geometry criteria requires fresh tiles.
 
+When pending tiles outnumber MPI ranks, each rank starts with one tile. Rank
+zero also meshes a tile while its main thread assigns the next pending tile
+to each available worker. Both ``MPI_exec_str`` and ``MPI.COMM_SELF.Spawn`` use
+the same queue. Tile IDs, checkpoint names and merge order stay fixed even
+when a different rank finishes a tile after a restart. With a single rank or
+at most one tile per rank, Mesher skips the queue.
+
 Each tile is meshed with a halo. Only connected portions of that halo which
 intersect the tile core with positive area are meshed. A core with no domain
 area produces an empty tile, even when its halo catches a boundary fragment.

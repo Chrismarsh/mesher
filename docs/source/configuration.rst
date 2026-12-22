@@ -709,8 +709,10 @@ By default Mesher will use MPI to launch the Mesher backend tasks.
     default, the existing grid selection uses the available worker count.
 
     For example, this meshes 96 tiles with at most eight active tile workers.
-    Each worker finishes one tile before starting its next. Completed tiles are
-    stored on disk and pairwise merge jobs use the same worker limit.
+    Each worker takes another pending tile when it finishes its current tile.
+    This can balance the cost of steep and flat terrain when tiles outnumber
+    workers. Completed tiles are stored on disk and pairwise merge jobs use
+    the same worker limit.
 
     .. code-block:: python
 

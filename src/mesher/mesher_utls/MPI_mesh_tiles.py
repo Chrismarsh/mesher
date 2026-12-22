@@ -8,6 +8,8 @@ except ModuleNotFoundError:
 ensure_mesher_on_path()
 from pathlib import Path
 import tempfile
+import time
+import traceback
 import cloudpickle
 import numpy as np
 from mpi4py import MPI
@@ -56,21 +58,80 @@ def mesh_tile(args):
                                      empty_tile=len(tris) == 0, merge_method='remesh'), args)
 
 
-# Distribute pending tiles across the ranks that actually started. Each completion marker
-# corresponds to a published tile, even when one rank handles several tiles.
+def _run_tile(args):
+    """Only a published archive and its metadata count towards stage progress."""
+    mesh_tile(args)
+    complete_task(args)
+
+
+def _schedule_tiles(tasks, world):
+    """Give each rank one tile, then hand out the rest as ranks finish.
+
+    Adjacent tiles can all cover expensive terrain. A rank that finishes a
+    cheap tile should be able to take the next pending tile immediately.
+    Every rank already has the same ordered list from the launcher. Exchange
+    only list offsets, since tile IDs can have gaps after a partial resume.
+    """
+    if world.size == 1 or len(tasks) <= world.size:
+        # No spare work to redistribute. Fixed-size launchers may have idle ranks.
+        for i in range(world.rank, len(tasks), world.size):
+            _run_tile(tasks[i])
+        return
+
+    if world.rank:
+        i = world.rank
+        while i is not None:
+            _run_tile(tasks[i])
+            world.send(world.rank, dest=0)
+            i = world.recv(source=0)
+        return
+
+    # Rank zero meshes on a single background thread so even a long native
+    # refinement there cannot stall the queue. All MPI calls stay on the main
+    # thread. At most one tile per rank is active, including on rank zero.
+    from concurrent.futures import ThreadPoolExecutor
+    pending = iter(range(world.size, len(tasks)))
+    peers = world.size - 1
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        local = pool.submit(_run_tile, tasks[0])
+        while peers:
+            if local is not None and local.done():
+                local.result()  # Propagate local failures before assigning more work.
+                i = next(pending, None)
+                local = pool.submit(_run_tile, tasks[i]) if i is not None else None
+            if local is not None and not world.iprobe(source=MPI.ANY_SOURCE):
+                # A blocking receive could strand rank zero's next tile while
+                # the other ranks are busy. Avoid spinning on its CPU core.
+                time.sleep(0.01)
+                continue
+            rank = world.recv(source=MPI.ANY_SOURCE)
+            i = next(pending, None)
+            world.send(i, dest=rank)
+            if i is None:
+                peers -= 1
+        if local is not None:
+            local.result()
+
+
 def main(pickle_file: str, disconnect: bool, expected_workers=None):
-    check_worker_count(MPI.COMM_WORLD.size, expected_workers)
+    world = MPI.COMM_WORLD
     if isinstance(disconnect, str):
         disconnect = str2bool(disconnect)
 
-    with open(pickle_file, 'rb') as f:
-        param_args = cloudpickle.load(f)
-
-    param_args_split = np.array_split(param_args, MPI.COMM_WORLD.size)
-
-    for args in param_args_split[MPI.COMM_WORLD.rank]:
-        mesh_tile(args)
-        complete_task(args)
+    try:
+        check_worker_count(world.size, expected_workers)
+        with open(pickle_file, 'rb') as f:
+            tasks = cloudpickle.load(f)
+        _schedule_tiles(tasks, world)
+    except BaseException:
+        # A failed worker can leave its peers waiting for a request or reply
+        # and a spawned parent waiting in Disconnect. Preserve the traceback
+        # and terminate this launch. Published tiles remain usable on resume.
+        if world.size > 1 or disconnect:
+            traceback.print_exc()
+            sys.stderr.flush()
+            world.Abort(1)
+        raise
 
     if disconnect:
         comm = MPI.Comm.Get_parent()
