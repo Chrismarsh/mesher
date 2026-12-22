@@ -4,11 +4,42 @@ from unittest.mock import patch
 import numpy as np
 from osgeo import gdal
 
-from mesher.mesher_cli import build_mesh_from_arrays, extract_point
+from mesher.mesher_cli import build_mesh_from_arrays, extract_point, _repair_elevations, _sample_elevations
 from mesher.mesh_topology import MeshTopologyError, audit_mesh
 
 
 class ExtractPointTests(unittest.TestCase):
+    def test_block_sampling_is_identical_to_scalar_on_edges_and_holes(self):
+        raster = gdal.GetDriverByName('MEM').Create('', 47, 19, 1, gdal.GDT_Float32)
+        raster.SetGeoTransform((-1900000, 10, 0, 3700000, 0, -25))
+        band = raster.GetRasterBand(1)
+        band.SetNoDataValue(-9999.)
+        rng = np.random.default_rng(231)
+        pixels = rng.normal(size=(19, 47)).astype('f4')
+        pixels[3:7, 8:11] = -9999.
+        pixels[0, 1] = np.nan
+        band.WriteArray(pixels)
+        coords = rng.uniform([0., 0.], [47., 19.], (500, 2))
+        coords = np.vstack((coords, [[-1.2, 6], [-.8, 3], [-4, -3], [47, 19],
+                                     [47.9, 19.5], [48.5, 20.5], [1, 0], [9, 4], [10, 5]]))
+        xy = coords * [10., -25.] + [-1900000., 3700000.]
+        expected = [extract_point(raster, *point) for point in xy]
+        with patch.object(band, 'ReadAsArray', wraps=band.ReadAsArray) as read:
+            np.testing.assert_equal(_sample_elevations(raster, band, xy), expected)
+            self.assertLessEqual(read.call_count, raster.RasterYSize)
+        with patch.object(band, 'ReadAsArray', side_effect=RuntimeError('failed block')):
+            np.testing.assert_equal(_sample_elevations(raster, band, xy), expected)
+        np.testing.assert_equal(_sample_elevations(raster, band, xy[-9:-8]), expected[-9:-8])
+
+    def test_sparse_repair_preserves_propagation_across_batches(self):
+        vertices = np.zeros((7, 3))
+        vertices[:, 2] = [1, 3, 4, np.nan, np.nan, 10, np.nan]
+        faces = np.array([[0, 1, 2], [0, 1, 3], [0, 3, 4], [4, 5, 6]])
+        invalid = np.isnan(vertices[:, 2])
+        with patch('mesher.mesher_cli.batches', return_value=[(0, 2), (2, 4)]):
+            _repair_elevations(vertices, faces, invalid, False)
+        np.testing.assert_array_equal(vertices[:, 2], [1, 3, 4, 2, 1.5, 10, 5.75])
+
     # Place vertices on DEM edges and near missing samples to exercise height recovery at the
     # boundary.
     def test_dem_vertices_and_nodata_fallback(self):
@@ -66,7 +97,7 @@ class ExtractPointTests(unittest.TestCase):
     # preserving its inputs.
     def assert_export_rejects(self, vertices, triangles, message):
         original_v, original_t = vertices.copy(), triangles.copy()
-        with patch('mesher.mesher_cli.extract_point') as sample:
+        with patch('mesher.mesher_cli._sample_elevations') as sample:
             with self.assertRaisesRegex(MeshTopologyError, message):
                 build_mesh_from_arrays(vertices, triangles, None, None, None, True, False)
             sample.assert_not_called()

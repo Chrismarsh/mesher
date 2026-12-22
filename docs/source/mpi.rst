@@ -41,10 +41,15 @@ Remove ``mpi_shared_edge_spacing``, ``mpi_shared_edge_constraints`` and
 tiles with ``reuse_mesh=False``. Keep older results in a separate output
 directory if needed.
 
-Export builds global neighbours and checks topology before sampling elevations
-or parameters. It preserves triangle count, connectivity and XY coordinates;
-it rejects hanging nodes and coincident boundary vertices instead of trying to
-repair the geometry after quality validation.
+Export verifies the final merge's cached neighbours or rebuilds them from
+the stitched mesh. Both paths reject hanging nodes and coincident boundary
+vertices before sampling elevations or parameters. Triangle count, connectivity
+and XY coordinates stay fixed.
+
+Mesher groups vertices by DEM block within each batch and restores the original
+vertex order after reading. Missing samples still use the surrounding 3 by 3
+pixels. If any heights remain missing, Mesher visits only faces with missing
+heights in their original order, so each repaired vertex can supply the next face.
 
 Progress and diagnostic output
 ++++++++++++++++++++++++++++++

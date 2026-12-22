@@ -75,7 +75,7 @@ class PreparationProgressTests(unittest.TestCase):
             Path(str(prefix) + '.ele').write_text('1 3 0\n1 1 2 3\n')
             band = SimpleNamespace(GetNoDataValue=lambda: -9999.)
             args = (directory + '/', 'dem', None, band, None, True, False)
-            with patch('mesher.mesher_cli.extract_point', side_effect=[2., 3., None]), \
+            with patch('mesher.mesher_cli._sample_elevations', return_value=np.array([2., 3., np.nan])), \
                     redirect_stdout(io.StringIO()) as log:
                 mesh = load_mesh_from_mesher_files(*args, show_progress=True)
             self.assertEqual(mesh['mesh']['vertex'][2, 2], 2.5)
@@ -83,7 +83,7 @@ class PreparationProgressTests(unittest.TestCase):
             self.assertIn('Reading Triangle elements: 1/1 faces', log.getvalue())
             self.assertIn('Vertices needing elevation repair: 1', log.getvalue())
             self.assertIn('Repairing missing elevations: 1/1 faces', log.getvalue())
-            with patch('mesher.mesher_cli.extract_point', return_value=None), \
+            with patch('mesher.mesher_cli._sample_elevations', return_value=np.full(3, np.nan)), \
                     redirect_stdout(io.StringIO()) as log:
                 with self.assertRaisesRegex(RuntimeError, 'invalid nodes after correction= 3'):
                     load_mesh_from_mesher_files(*args, show_progress=True)

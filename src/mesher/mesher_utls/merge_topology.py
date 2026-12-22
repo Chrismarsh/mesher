@@ -6,20 +6,23 @@ interrupted cache can always be rebuilt. A mesh and sidecar may temporarily
 belong to different generations during publication; the geometry signature
 prevents pairing old face IDs with new coordinates or connectivity.
 """
+from contextlib import closing
 import json
 import math
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import tempfile
 import zipfile
 import zlib
 
 import numpy as np
 
-from mesher.mesh_store import batches
-from mesher.mesh_topology import build_neighbours
+from mesher.mesh_store import BATCH_SIZE, batches, copy_array
+from mesher.mesh_topology import build_neighbours, validate_geometry
 from .disk_frontier import face_area_sum
+from .mpi_progress import StepProgress
 
 
 def topology_path(mesh):
@@ -102,7 +105,7 @@ def _read(path, key, nfaces, work):
                 target = work / (name + '.npy')
                 with archive.open(name + '.npy') as source, target.open('wb') as out:
                     shutil.copyfileobj(source, out, length=1024 * 1024)
-                a = np.load(target, mmap_mode='r', allow_pickle=False)
+                a = np.lib.format.open_memmap(target, mode='r')
                 if (a.ndim != 2 or a.shape[1] != columns or a.dtype.kind != 'i'
                         or a.dtype.itemsize not in (4, 8) or not a.flags.c_contiguous):
                     return None
@@ -120,9 +123,88 @@ def _read(path, key, nfaces, work):
                         or np.any(neighbours[faces, slots] != -1)):
                     return None
             return neighbours, (edges, area)
-    except (OSError, EOFError, ValueError, TypeError, KeyError, zipfile.BadZipFile, zlib.error):
+    except (OSError, EOFError, ValueError, TypeError, KeyError, OverflowError, zipfile.BadZipFile, zlib.error):
         # Losing a cache must never mean losing its otherwise valid parent mesh.
         return None
+
+
+def _matches_faces(triangles, neighbours, boundary, scratch, step):
+    """Verify opposite-edge slots in linear passes without sorting all 3N edges."""
+    # Reciprocal row IDs alone cannot detect a wrong slot, or an interior
+    # edge marked open on both faces. Only open edges need an index.
+    with closing(sqlite3.connect(str(scratch / 'open.sqlite'))) as db:
+        db.execute('PRAGMA cache_size=-4096')
+        db.execute('CREATE TABLE edges (a INTEGER, b INTEGER, PRIMARY KEY(a,b)) WITHOUT ROWID')
+        cursor = 0
+        for lo, hi in batches(len(triangles)):
+            block = neighbours[lo:hi]
+            if block.min() < -1 or block.max() >= len(triangles):
+                return False
+            a, b, c = block.T
+            if np.any(((a >= 0) & ((a == b) | (a == c))) | ((b >= 0) & (b == c))):
+                return False
+            opened = np.argwhere(block == -1)
+            opened[:, 0] += lo
+            if not np.array_equal(opened, boundary[cursor:cursor + len(opened)]):
+                return False
+            cursor += len(opened)
+            faces, slots = opened.T
+            left = triangles[faces, (slots + 1) % 3]
+            right = triangles[faces, (slots + 2) % 3]
+            try:
+                db.executemany('INSERT INTO edges VALUES (?,?)',
+                               zip(np.minimum(left, right).tolist(), np.maximum(left, right).tolist()))
+            except sqlite3.IntegrityError:
+                return False
+            for slot in range(3):
+                faces = np.flatnonzero(block[:, slot] >= 0) + lo
+                targets = neighbours[faces, slot]
+                back = neighbours[targets] == faces[:, None]
+                if np.any(faces == targets) or not back.any(axis=1).all():
+                    return False
+                other = back.argmax(axis=1)
+                u, v = triangles[faces, (slot + 1) % 3], triangles[faces, (slot + 2) % 3]
+                x, y = triangles[targets, (other + 1) % 3], triangles[targets, (other + 2) % 3]
+                if not (((u == x) & (v == y)) | ((u == y) & (v == x))).all():
+                    return False
+            step.completed = hi
+        return cursor == len(boundary)
+
+
+def prepared_neighbours(mesh, vertices, triangles, work, show_progress=False):
+    """Reuse the final MPI audit. Legacy archives pay for one external sort.
+
+    The file descriptor is the one used to unpack the geometry, so a path
+    replacement cannot associate a different mesh with the extracted rows.
+    """
+    work = Path(work)
+    path = topology_path(mesh.name)
+    key = geometry_key(mesh)
+    output = work / 'neighbours.npy'
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        with StepProgress('Reading final MPI topology', enabled=show_progress):
+            cached = _read(path, key, len(triangles), Path(tmp))
+        if cached is not None:
+            neighbours, (boundary, _) = cached
+            validate_geometry(triangles, len(vertices), vertices, BATCH_SIZE, show_progress=show_progress)
+            with StepProgress('Verifying cached neighbours', len(triangles), 'faces', enabled=show_progress) as step:
+                valid = _matches_faces(triangles, neighbours, boundary, Path(tmp), step)
+            if valid:
+                # Preparation and METIS use int64. Widen in batches on disk
+                # to avoid an implicit whole-graph cast later.
+                with StepProgress('Reusing validated final MPI neighbours', enabled=show_progress):
+                    return copy_array(output, neighbours, np.int64)
+
+        result = build_neighbours(triangles, len(vertices), vertices, chunk_size=BATCH_SIZE,
+                                  output_path=output, temporary_directory=work, show_progress=show_progress)
+        try:
+            save(path, key, result, summarize(vertices, triangles, result, tmp))
+        except OSError as exc:
+            # The archive may be on read-only storage. Export can still
+            # finish from the checked working copy.
+            if show_progress:
+                print(f'Could not save optional final topology: {exc}', flush=True)
+        return result
 
 
 def input_topology(mesh, mesh_path, vertices, triangles, work, enabled, retry_cache=None):
